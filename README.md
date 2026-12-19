@@ -187,6 +187,21 @@ python src/main.py --post-process "<会議フォルダのパス>"
 python src/main.py --post-process "<会議フォルダのパス>" --postprocess-backend haas_ja
 ```
 
+### ローカル後処理サーバー・サーバー連携（検証用）
+
+録音データを受け取ってバックグラウンドで議事録を生成し、共有URLからブラウザ閲覧できるローカルテストサーバーを起動できます。
+
+```powershell
+$env:GJI_UPLOAD_TOKEN = "<32文字以上の送信トークン>"
+$env:GJI_VIEW_TOKEN   = "<32文字以上の閲覧トークン（送信トークンとは別の値）>"
+.\.venv\Scripts\python.exe src/main.py --server --server-data "<保存先フォルダ>" --port 8443
+# 議事録の保存先を分ける場合は --server-reports "<出力先フォルダ>"、ASR方式を固定する場合は --postprocess-backend を併用
+```
+
+- サーバー本体は現時点ではループバック検証向けで、`127.0.0.1` でのみ待ち受け、`Host` / `Origin` を `127.0.0.1`・`localhost` に限定しています。
+- ブラウザで `http://127.0.0.1:8443/share#<閲覧トークン>` を開くと、`HttpOnly` Cookie を発行して会議一覧（`/meetings/`）へ遷移します。
+- GUI 側は **設定 → 動作モード・サーバー接続...** から「サーバー連携」に切り替えて送信先アドレスと送信用トークンを入力すると、録音フォルダの送信・処理状況の確認ができます（送信用トークンはアプリ起動中のみメモリに保持され、`settings.json` には保存されません。外部ホスト宛は `https://` のみ許可します）。
+
 ---
 
 ## 🎬 使い方
@@ -331,6 +346,8 @@ pipenv run python src/main.py --import-video "D:\Videos\meeting.mp4" --video-sna
 | `postprocess_backend` | `whisper` | 後処理の文字起こし方式。`fast_ja_en`・`haas_ja` は日本語・英語のみ |
 | `fast_asr_threads` | `4` | 高速な日英文字起こしに使うCPUスレッド数 |
 | `haas_refine` | `false` | リアルタイム高速版で、日本語の確定後清書に Haas を使う |
+| `server_link_enabled` | `false` | GUI の後処理ボタンをサーバー送信モードに切り替える |
+| `server_url` | `http://127.0.0.1:8443` | サーバー連携時の送信先アドレス |
 | `echo_delay_ms` | `0` | AECへ渡す再生→マイクの遅延ヒント（`0`は自動推定） |
 | `marker_hotkey` | `ctrl+shift+m` | マーカーのグローバルホットキー |
 | `summary_provider` | `none` | `none` / `ollama` / `claude` |

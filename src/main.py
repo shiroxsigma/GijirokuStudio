@@ -1,10 +1,6 @@
-"""Launch the GijirokuStudio desktop app or command-line tools."""
+"""Launch the GijirokuStudio desktop app, local server, or command-line tools."""
+import os
 import sys
-import tkinter as tk
-
-from gijiroku.gui import MeetingRecorderGUI
-from gijiroku.postprocess.video import import_video_file
-from gijiroku.postprocess.pipeline import post_process_folder
 
 
 if __name__ == "__main__":
@@ -18,9 +14,43 @@ if __name__ == "__main__":
         help="動画から音声を抽出し、文字起こしと議事録を生成")
     parser.add_argument("--video-snapshots", action="store_true",
         help="動画入力時に画面変化を画像として保存し、議事録に表示")
+    parser.add_argument("--server", action="store_true",
+        help="同じPCから接続できるサーバーを起動")
+    parser.add_argument("--server-data", metavar="FOLDER",
+        help="サーバーの受信データと議事録の保存先")
+    parser.add_argument("--server-reports", metavar="FOLDER",
+        help="完成した議事録の保存先（既定は --server-data 配下の results）")
+    parser.add_argument("--port", type=int, default=8443,
+        help="サーバーの待受ポート（既定: 8443）")
     args = parser.parse_args()
 
-    if args.import_video:
+    if args.server_reports and not args.server:
+        parser.error("--server-reports は --server と同時に指定してください")
+
+    if args.server:
+        if args.import_video or args.post_process or args.video_snapshots:
+            parser.error("--server は動画取込やローカル後処理と同時に指定できません")
+        if not args.server_data:
+            parser.error("--server-data でサーバーの保存先を指定してください")
+        if not 1 <= args.port <= 65535:
+            parser.error("--port は1〜65535で指定してください")
+        upload_token = os.environ.get("GJI_UPLOAD_TOKEN", "")
+        view_token = os.environ.get("GJI_VIEW_TOKEN", "")
+        if min(len(upload_token), len(view_token)) < 32 or upload_token == view_token:
+            parser.error("GJI_UPLOAD_TOKEN と GJI_VIEW_TOKEN に別々の32文字以上の値が必要です")
+        from gijiroku.server import serve
+
+        try:
+            serve(args.server_data, args.port, upload_token, view_token,
+                  backend=args.postprocess_backend, reports_dir=args.server_reports)
+        except KeyboardInterrupt:
+            pass
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.exit(1, f"[サーバー起動エラー] {exc}\n")
+    elif args.import_video:
+        from gijiroku.postprocess.pipeline import post_process_folder
+        from gijiroku.postprocess.video import import_video_file
+
         try:
             imported_folder = import_video_file(
                 args.import_video, capture_scenes=args.video_snapshots)
@@ -30,12 +60,17 @@ if __name__ == "__main__":
             print(f"[ERROR] {e}")
             sys.exit(1)
     elif args.post_process:
+        from gijiroku.postprocess.pipeline import post_process_folder
+
         try:
             post_process_folder(args.post_process, backend=args.postprocess_backend)
         except Exception as e:
             print(f"[ERROR] {e}")
             sys.exit(1)
     else:
+        import tkinter as tk
+        from gijiroku.gui import MeetingRecorderGUI
+
         root = tk.Tk()
         app = MeetingRecorderGUI(root)
 

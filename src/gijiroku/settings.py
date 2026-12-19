@@ -1,10 +1,29 @@
 """Shared application settings and terminology."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 from .paths import SETTINGS_PATH, GLOSSARY_PATH
 
+
+_app_settings_override = ContextVar("app_settings_override", default=None)
+
+
+@contextmanager
+def override_app_settings(values):
+    """Give the shared postprocessor a settings snapshot for this invocation."""
+    token = _app_settings_override.set(dict(values))
+    try:
+        yield
+    finally:
+        _app_settings_override.reset(token)
+
+
 def load_app_settings():
     """Read settings.json into a dict ({} if absent/invalid). Shared by GUI & CLI."""
+    override = _app_settings_override.get()
+    if override is not None:
+        return dict(override)
     if not os.path.exists(SETTINGS_PATH):
         return {}
     try:

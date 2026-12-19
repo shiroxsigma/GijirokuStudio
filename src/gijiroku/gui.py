@@ -34,6 +34,8 @@ from .asr.backlog import AudioBacklogQueue
 from .asr.realtime import PartialLeakageGuard, remove_cross_role_duplicates
 from .asr.whisper import load_whisper_model
 from .settings import load_glossary
+from .server_client import (ServerClientError, normalize_server_url, submit_recording,
+                            validate_upload_token)
 from .window_preview import WindowPreview, pick_window
 from .translation import (TRANSLATION_MODELS, DEFAULT_TRANSLATION_MODEL,
                           create_translation_model, EnglishTranslationWorker, TranslationRequest)
@@ -361,6 +363,9 @@ class MeetingRecorderGUI:
         # AI summary of the transcript, generated during post-processing
         self.SUMMARY_PROVIDER = "none"   # none | ollama | claude
         self.SUMMARY_MODEL = ""          # empty = provider default
+        self.SERVER_LINK_ENABLED = False
+        self.SERVER_URL = "http://127.0.0.1:8443"
+        self.SERVER_UPLOAD_TOKEN = ""
 
         self._enumerate_audio_devices()
         self._load_settings()
@@ -414,6 +419,8 @@ class MeetingRecorderGUI:
                 self.OCR_ENABLED = bool(s.get("ocr_enabled", self.OCR_ENABLED))
                 self.SUMMARY_PROVIDER = str(s.get("summary_provider", self.SUMMARY_PROVIDER))
                 self.SUMMARY_MODEL = str(s.get("summary_model", self.SUMMARY_MODEL))
+                self.SERVER_LINK_ENABLED = bool(s.get("server_link_enabled", self.SERVER_LINK_ENABLED))
+                self.SERVER_URL = str(s.get("server_url", self.SERVER_URL))
         except Exception as e:
             print(f"[設定読み込み警告] {e}")
 
@@ -450,11 +457,15 @@ class MeetingRecorderGUI:
                 "ocr_enabled": self.OCR_ENABLED,
                 "summary_provider": self.SUMMARY_PROVIDER,
                 "summary_model": self.SUMMARY_MODEL,
+                "server_link_enabled": self.SERVER_LINK_ENABLED,
+                "server_url": self.SERVER_URL,
             })
             with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
                 json.dump(existing, f, indent=2, ensure_ascii=False)
+            return True
         except Exception as e:
             print(f"[設定保存警告] {e}")
+            return False
 
     # ------------------------------------------------------------------ UI
 
@@ -463,6 +474,7 @@ class MeetingRecorderGUI:
         menubar = tk.Menu(self.root)
         menu_settings = tk.Menu(menubar, tearoff=0)
         menu_settings.add_command(label="設定を開く...", command=self._open_settings_dialog)
+        menu_settings.add_command(label="動作モード・サーバー接続...", command=self._open_server_settings)
         menu_settings.add_separator()
         menu_settings.add_command(label="設定をリセット", command=self._reset_settings)
         menubar.add_cascade(label="設定", menu=menu_settings)
@@ -611,12 +623,12 @@ class MeetingRecorderGUI:
         row_post = ttk.Frame(frame_ctrl)
         row_post.pack(fill="x", pady=(3, 0))
         self.btn_postprocess = tk.Button(
-            row_post, text="📄 議事録を生成（後処理）", bg="#0ea5e9", fg="white",
+            row_post, text=self._recording_action_text(), bg="#0ea5e9", fg="white",
             font=("BIZ UDゴシック", 10, "bold"), relief="raised", padx=10, pady=6,
-            command=self._run_postprocess)
+            command=self._run_recording_action)
         self.btn_postprocess.pack(side="left", fill="x", expand=True)
         self.btn_import_video = tk.Button(
-            row_post, text="🎬 動画から生成", bg="#8b5cf6", fg="white",
+            row_post, text=self._local_video_action_text(), bg="#8b5cf6", fg="white",
             font=("BIZ UDゴシック", 10, "bold"), relief="raised", padx=10, pady=6,
             command=self._run_video_import)
         self.btn_import_video.pack(side="left", padx=(6, 0))
@@ -1067,6 +1079,97 @@ class MeetingRecorderGUI:
             if self.combo_mode.current() == 1 and self._preloaded_transcriber is None:
                 self._preload_model()
 
+    def _recording_action_text(self, in_list=False):
+        if self.SERVER_LINK_ENABLED:
+            return "サーバーへ送信・状況を確認"
+        return "📄 議事録を生成/再生成" if in_list else "📄 議事録を生成（後処理）"
+
+    def _local_video_action_text(self):
+        return "🎬 動画からローカル生成" if self.SERVER_LINK_ENABLED else "🎬 動画から生成"
+
+    def _run_recording_action(self, folder=None):
+        if self.SERVER_LINK_ENABLED:
+            self._send_recording_to_server(folder)
+        else:
+            self._run_postprocess(folder)
+
+    def _send_recording_to_server(self, folder=None):
+        if self._post_running:
+            messagebox.showinfo("実行中", "現在の処理が終わってから送信してください。")
+            return
+        if folder is None:
+            folder = filedialog.askdirectory(
+                title="サーバーへ送る記録フォルダを選択", initialdir=self._last_record_dir or BASE_DIR)
+        if not folder:
+            return
+        recording_dir = self._recording_dir
+        if (recording_dir and os.path.normcase(os.path.realpath(folder))
+                == os.path.normcase(os.path.realpath(recording_dir))):
+            messagebox.showinfo("保存処理中", "記録の保存が完了してから送信してください。")
+            return
+        try:
+            url = normalize_server_url(self.SERVER_URL)
+            token = validate_upload_token(self.SERVER_UPLOAD_TOKEN)
+        except ServerClientError as exc:
+            messagebox.showerror("サーバー接続設定", str(exc), parent=self.root)
+            return
+        if not messagebox.askokcancel(
+                "サーバーへ送信",
+                f"送信先  {url}\n記録フォルダ  {os.path.basename(os.path.normpath(folder))}\n\n"
+                "録音・画面キャプチャなどを送信します。生成した議事録と関連素材は共有リンクの閲覧者に表示されます。\n"
+                "登録済みの場合は処理状況を表示します。", parent=self.root):
+            return
+        self._post_running = True
+        self.btn_postprocess.config(state="disabled", text="接続中...")
+        self.btn_import_video.config(state="disabled")
+        self.progress_post.config(value=0)
+        self.label_progress.config(text="サーバーに接続中...")
+        result_queue = queue.SimpleQueue()
+        threading.Thread(target=self._server_request_worker, args=(folder, url, token, result_queue),
+                         daemon=True).start()
+        self.root.after(100, self._check_server_request, result_queue)
+
+    @staticmethod
+    def _server_request_worker(folder, url, token, result_queue):
+        try:
+            result = submit_recording(folder, url, token,
+                                      on_upload=lambda: result_queue.put(("uploading", None)))
+            result_queue.put(("done", result))
+        except ServerClientError as exc:
+            result_queue.put(("error", str(exc)))
+        except Exception:
+            result_queue.put(("error", "録音の送信処理でエラーが発生しました。"))
+
+    def _check_server_request(self, result_queue):
+        try:
+            phase, result = result_queue.get_nowait()
+        except queue.Empty:
+            self.root.after(100, self._check_server_request, result_queue)
+            return
+        if phase == "uploading":
+            self.btn_postprocess.config(text="送信中...")
+            self.label_progress.config(text="録音を準備・送信中...")
+            self.root.after(100, self._check_server_request, result_queue)
+            return
+        self._post_running = False
+        self._finish_postprocess_ui("成功" if phase == "done" else "失敗")
+        if phase == "error":
+            self.label_progress.config(text="サーバー送信を確認できませんでした")
+            messagebox.showerror("サーバー送信", result, parent=self.root)
+            return
+        status = {
+            "queued": "送信済み・処理待ち",
+            "running": "サーバーで議事録を生成中",
+            "completed": "サーバーで議事録の生成が完了",
+            "failed": "サーバーで議事録の生成に失敗",
+        }[result["state"]]
+        self.label_progress.config(text=status)
+        self._log(f"[サーバー] {status}")
+        if result["state"] == "failed":
+            detail = str(result.get("error") or "")[:300]
+            messagebox.showwarning("サーバー後処理", f"{status}\n\n{detail}" if detail else status,
+                                   parent=self.root)
+
     def _run_postprocess(self, folder=None):
         if self._post_running:
             messagebox.showinfo("実行中", "後処理がすでに実行中です。")
@@ -1174,13 +1277,13 @@ class MeetingRecorderGUI:
             self.root.after(0, self._finish_postprocess_ui, result)
 
     def _finish_postprocess_ui(self, result):
-        self.btn_postprocess.config(state="normal", text="📄 議事録を生成（後処理）")
-        self.btn_import_video.config(state="normal", text="🎬 動画から生成")
+        self.btn_postprocess.config(state="normal", text=self._recording_action_text())
+        self.btn_import_video.config(state="normal", text=self._local_video_action_text())
         self.btn_cancel_post.config(state="disabled", text="✖ 中断")
         self.label_progress.config(text="" if result == "成功" else result)
         if result != "成功":
             self.progress_post.config(value=0)
-        if not self.is_recording:
+        if not self.is_recording and not self.stop_event.is_set():
             self.label_status.config(text="ステータス: 停止中", foreground="#6b7280")
 
     # ------------------------------------------------------- Capture region
@@ -1603,12 +1706,14 @@ class MeetingRecorderGUI:
                 return
             win.destroy()
             self._browser_win = None
-            self._run_postprocess(row["path"])
+            self._run_recording_action(row["path"])
 
         bar = ttk.Frame(win, padding=(10, 8))
         bar.pack(side="bottom", fill="x")
-        for text, cmd in (("📄 議事録を生成/再生成", _run_post),
-                          ("⚡ 補正済みHTML", _open_final_html),
+        self._browser_recording_action = ttk.Button(bar, text=self._recording_action_text(in_list=True),
+                                                    command=_run_post)
+        self._browser_recording_action.pack(side="left", padx=(0, 6))
+        for text, cmd in (("⚡ 補正済みHTML", _open_final_html),
                           ("📝 Markdown", lambda: _open_report("md")),
                           ("🌐 HTML", lambda: _open_report("html")),
                           ("📁 フォルダを開く", _open_folder),
@@ -1627,6 +1732,60 @@ class MeetingRecorderGUI:
 
         win.protocol("WM_DELETE_WINDOW", _on_close)
         _reload()
+
+    def _open_server_settings(self):
+        if self._post_running:
+            messagebox.showinfo("実行中", "現在の処理が終わってから設定を変更してください。", parent=self.root)
+            return
+        dlg = tk.Toplevel(self.root)
+        dlg.title("GijirokuStudio - 動作モード・サーバー接続")
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        frame = ttk.Frame(dlg, padding=16)
+        frame.pack(fill="both", expand=True)
+        server_enabled = tk.BooleanVar(value=self.SERVER_LINK_ENABLED)
+        server_url = tk.StringVar(value=self.SERVER_URL)
+        upload_token = tk.StringVar(value=self.SERVER_UPLOAD_TOKEN)
+        ttk.Radiobutton(frame, text="スタンドアローン（このPCで議事録を生成）", variable=server_enabled,
+                        value=False).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 5))
+        ttk.Radiobutton(frame, text="サーバー連携（録音を送って議事録を生成）", variable=server_enabled,
+                        value=True).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        ttk.Label(frame, text="サーバーのアドレス").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=4)
+        ttk.Entry(frame, textvariable=server_url, width=40).grid(row=2, column=1, sticky="ew", pady=4)
+        ttk.Label(frame, text="送信用トークン").grid(row=3, column=0, sticky="w", padx=(0, 10), pady=4)
+        ttk.Entry(frame, textvariable=upload_token, show="*", width=40).grid(row=3, column=1, sticky="ew", pady=4)
+        ttk.Label(frame, text="送信用トークンはアプリを開いている間だけ保持します。").grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        def _apply():
+            enabled = server_enabled.get()
+            url = server_url.get().strip()
+            token = upload_token.get().strip()
+            try:
+                if enabled:
+                    url = normalize_server_url(url)
+                    token = validate_upload_token(token)
+            except ServerClientError as exc:
+                messagebox.showerror("サーバー接続設定", str(exc), parent=dlg)
+                return
+            previous = self.SERVER_LINK_ENABLED, self.SERVER_URL, self.SERVER_UPLOAD_TOKEN
+            self.SERVER_LINK_ENABLED, self.SERVER_URL, self.SERVER_UPLOAD_TOKEN = enabled, url, token
+            if not self._save_settings():
+                self.SERVER_LINK_ENABLED, self.SERVER_URL, self.SERVER_UPLOAD_TOKEN = previous
+                messagebox.showerror("設定の保存", "設定を保存できませんでした。", parent=dlg)
+                return
+            self.btn_postprocess.config(text=self._recording_action_text())
+            self.btn_import_video.config(text=self._local_video_action_text())
+            if self._browser_win is not None and self._browser_win.winfo_exists():
+                self._browser_recording_action.config(text=self._recording_action_text(in_list=True))
+            dlg.destroy()
+
+        actions = ttk.Frame(frame)
+        actions.grid(row=5, column=0, columnspan=2, sticky="e", pady=(4, 0))
+        ttk.Button(actions, text="キャンセル", command=dlg.destroy).pack(side="left", padx=(0, 6))
+        ttk.Button(actions, text="保存", command=_apply).pack(side="left")
 
     def _open_settings_dialog(self):
         dlg = tk.Toplevel(self.root)
