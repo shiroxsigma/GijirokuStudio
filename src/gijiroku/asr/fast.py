@@ -2,6 +2,8 @@
 
 Pipeline: Silero VAD -> early Whisper LID -> ReazonSpeech (ja) / Parakeet
 (en), with partial drafts, Japanese punctuation, and an idle-time refine pass.
+With haas_dir, the Japanese refine pass uses Haas-ja v1.5 instead of
+ReazonSpeech (drafts and first finals stay on the faster ReazonSpeech).
 """
 from __future__ import annotations
 
@@ -36,10 +38,12 @@ class FastJapaneseEnglishASR:
     partial_window = 8.0
     refine_gap = 2.0
     refine_max = 25.0
+    haas = None
 
     def __init__(self, models_dir: str, threads: int = 4,
                  min_silence: float = 0.35, max_speech: float = 12.0,
-                 hotwords_file: str = "", replacements: dict | None = None):
+                 hotwords_file: str = "", replacements: dict | None = None,
+                 haas_dir: str = ""):
         try:
             import sherpa_onnx
         except ImportError as exc:
@@ -55,6 +59,9 @@ class FastJapaneseEnglishASR:
         from .punct import JapanesePunctuator
         self.punctuator = JapanesePunctuator(
             os.path.join(models_dir, "mojicast-punct-onnx"), self.threads)
+        if haas_dir:
+            from .haas import HaasJapaneseASR
+            self.haas = HaasJapaneseASR(haas_dir, threads=self.threads)
 
         self._min_silence = min_silence
         self._max_speech = max_speech
@@ -90,7 +97,9 @@ class FastJapaneseEnglishASR:
         self._partial_prev = ""
         self._partial_stable = ""
         self.partials_enabled = True
+        self.haas_only_ja = False
         self.defer_refinement = False
+        self._last_refined_end = 0
         self._deferred_audio = None
         self._deferred_groups = []
 
@@ -99,7 +108,7 @@ class FastJapaneseEnglishASR:
         other = self.__class__.__new__(self.__class__)
         for name in ("sherpa", "models_dir", "threads", "hotwords_file",
                      "replacements", "reazon", "parakeet", "lid", "punctuator",
-                     "_min_silence", "_max_speech"):
+                     "haas", "_min_silence", "_max_speech"):
             setattr(other, name, getattr(self, name))
         other._init_session()
         return other
@@ -240,12 +249,15 @@ class FastJapaneseEnglishASR:
         self._group = []
         langs = [x[2] for x in group]
         lang = max(set(langs), key=langs.count)
-        fast = " ".join(x[3] for x in group)
+        fast = " ".join(x[3] for x in group if x[3])
         event = FastASREvent("refine", fast, lang, group[0][0], last_end)
         samples = None
         # Do not destroy genuine code-switching by forcing a majority model.
         if len(set(langs)) == 1:
-            samples = self._history_slice(max(0, group[0][0] - self.sample_rate), last_end)
+            slice_start = min(group[0][0],
+                              max(self._last_refined_end, group[0][0] - self.sample_rate))
+            samples = self._history_slice(slice_start, last_end)
+        self._last_refined_end = max(self._last_refined_end, last_end)
         if self.defer_refinement:
             offset = size = 0
             if samples is not None:
@@ -261,12 +273,27 @@ class FastJapaneseEnglishASR:
                     return []
             self._deferred_groups.append((event, offset, size))
             return []
-        return [self._refine_event(event, samples)]
+        refined = self._refine_event(event, samples)
+        return [refined] if refined.text else []
+
+    def _decode_refine(self, samples, lang):
+        if lang != "ja" or self.haas is None:
+            return self._decode_lang(samples, lang)
+        text = self.haas.transcribe(samples)
+        for wrong, right in self.replacements.items():
+            text = text.replace(wrong, right)
+        return text
 
     def _refine_event(self, event, samples):
         if samples is not None:
-            text = self._decode_lang(samples, event.language)
-            if len(text) >= 0.7 * len(event.text):
+            text = self._decode_refine(samples, event.language)
+            if self.haas_only_ja and self.haas is not None and event.language == "ja":
+                if text and text.isascii() and any(c.isalpha() for c in text):
+                    retry = self._decode_lang(samples, "en")
+                    if retry:
+                        event.language, text = "en", retry
+                event.text = text
+            elif len(text) >= 0.7 * len(event.text):
                 event.text = text
         return event
 
@@ -311,6 +338,16 @@ class FastJapaneseEnglishASR:
             if lang not in ("ja", "en"):
                 lang = self._identify(samples)
             lang = self._stable_language(lang, len(samples) / self.sample_rate)
+            if self.haas_only_ja and self.haas is not None:
+                if self._group and self._group[-1][2] != lang:
+                    out.extend(self._refine(force=True))
+                if lang == "ja":
+                    self._group.append((start, end, "ja", ""))
+                    self._last_lang = "ja"
+                    self._early_lang = None
+                    self._partial_prev = ""
+                    self._partial_stable = ""
+                    continue
             text = self._decode_lang(samples, lang)
             # If the decoded script strongly contradicts LID, retry once with
             # the other specialist before displaying anything.
@@ -318,6 +355,15 @@ class FastJapaneseEnglishASR:
                          or (lang == "ja" and text.isascii()
                              and any(c.isalpha() for c in text))):
                 other = "ja" if lang == "en" else "en"
+                if self.haas_only_ja and self.haas is not None and other == "ja":
+                    if self._group and self._group[-1][2] != "ja":
+                        out.extend(self._refine(force=True))
+                    self._group.append((start, end, "ja", ""))
+                    self._last_lang = "ja"
+                    self._early_lang = None
+                    self._partial_prev = ""
+                    self._partial_stable = ""
+                    continue
                 retry = self._decode_lang(samples, other)
                 if retry:
                     lang, text = other, retry

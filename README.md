@@ -14,7 +14,7 @@
 - **リアルタイム文字起こし（高負荷モード）** — 高速なReazonSpeech（日英）または faster-whisper を選択可能
 - **リアルタイム話者分離** — マイクとスピーカーを別々に認識し、暫定字幕から最終HTMLまで「自分 / 相手」を維持
 - **英語→日本語のローカル字幕翻訳** — 日英の自動判定を維持し、英語の確定字幕だけを翻訳。横長GUIの左列に原文、右列に日本語訳と日本語の発言を、同じ時刻・話者・順序で表示
-- **議事録の自動生成（後処理）** — 高速ASR（日英）または Whisper を選択して再文字起こし → スライドOCR → AI要約 → Markdown / HTML / DOCX 出力
+- **議事録の自動生成（後処理）** — 高速ASR（日英）・高精度日本語ASR（Haas）・Whisper から選択して再文字起こし → スライドOCR → AI要約 → Markdown / HTML / DOCX 出力
 - **AI要約** — サマリ・決定事項・アクションアイテム（担当／期限）・未決事項を抽出。Ollama（ローカル完結）または Claude API を選択
 - **スライドOCR** — Windows 内蔵の日本語 OCR でスライドの文字を抽出。音声で拾えない数値・固有名詞を補完（既定 OFF）
 - **記録一覧ブラウザ** — 過去の記録を一覧・全文検索し、その場で再後処理
@@ -73,10 +73,23 @@ Python 3.13 の64bit版が必要です。`SETUP.bat` は動作する `ffmpeg.exe
 初回はインターネットに接続し、完了するまでウィンドウを閉じずに待ってください。
 
 Pipenvでの `.venv` の作成、`Pipfile.lock` の `default`・`local` に固定した実行用ライブラリ、日英文字起こしモデル、
-省電力のElanMT-tiny英日翻訳モデルを順に導入します。既存の仮想環境と導入済みモデルは再利用します。
-翻訳モデルの変換用PyTorch・Transformersは一時環境だけで使い、終了後に削除します。
+省電力のElanMT-tiny英日翻訳モデル、高精度日本語文字起こしモデル（Haas）を順に導入します。既存の仮想環境と導入済みモデルは再利用します。
+翻訳モデルの変換用PyTorch・TransformersやHaasの変換用ONNXライブラリは一時環境だけで使い、終了後に削除します。
 エラー時はその段階で停止し、内容を表示します。完了後は `RUN_EXE.bat` で起動してください。
 コマンドから終了待ちを省略する場合は `SETUP.bat --no-pause` を使えます。
+
+### 高精度日本語文字起こし（Haas-ja v1.5 4bit）
+
+`python src/setup_haas_asr.py` は [StudioYebisu-ship-it/Haas-ja-v1.5-Ternary-4bit](https://huggingface.co/StudioYebisu-ship-it/Haas-ja-v1.5-Ternary-4bit)
+（Apache-2.0）の4bit重み（約323MB、リビジョンとSHA-256を固定）をダウンロードし、
+一時環境（numpy + onnx のみ）で ONNX に無劣化変換して `models/fast_ja_en/haas-ja-v1.5-q4-onnx/` に置きます。
+実行時は PyTorch 不要で、既存の onnxruntime・sentencepiece・numpy だけで動きます。
+
+- **後処理**: 設定の「後処理ASR」で「高精度 日本語（Haas）/英語（Parakeet）」を選択（CLIは `--postprocess-backend haas_ja`）。
+  日本語は Haas、英語は Parakeet で認識します。
+- **リアルタイム**: 「日本語の清書（確定後の補正）に高精度なHaasを使う」をON。途中字幕・最初の確定字幕は
+  高速な ReazonSpeech のまま、発話の切れ目の清書だけを Haas で置き換えます。
+- Haas はタイムスタンプ・ホットワードに非対応です。時刻は区間単位で付き、用語辞書は置換として適用されます。
 
 手動で導入する場合:
 
@@ -170,8 +183,8 @@ ONにした後の日本語の発言は、訳文との前後関係が分かるよ
 
 ```bash
 python src/main.py --post-process "<会議フォルダのパス>"
-# 一回だけ方式を指定する場合
-python src/main.py --post-process "<会議フォルダのパス>" --postprocess-backend fast_ja_en
+# 一回だけ方式を指定する場合（fast_ja_en / haas_ja / whisper）
+python src/main.py --post-process "<会議フォルダのパス>" --postprocess-backend haas_ja
 ```
 
 ---
@@ -315,8 +328,9 @@ pipenv run python src/main.py --import-video "D:\Videos\meeting.mp4" --video-sna
 | `realtime_whisper_model` | `base` | 高負荷モードのリアルタイム文字起こし用モデル |
 | `realtime_backend` | `fast_ja_en` | `fast_ja_en`（高速な日英）/ `whisper`（従来方式） |
 | `realtime_caption_mode` | `both` | 原文欄の字幕表示。`both`（途中＋確定）/ `partial_only`（途中のみ）/ `final_only`（確定のみ） |
-| `postprocess_backend` | `whisper` | 後処理の文字起こし方式。`fast_ja_en` は日本語・英語のみ |
+| `postprocess_backend` | `whisper` | 後処理の文字起こし方式。`fast_ja_en`・`haas_ja` は日本語・英語のみ |
 | `fast_asr_threads` | `4` | 高速な日英文字起こしに使うCPUスレッド数 |
+| `haas_refine` | `false` | リアルタイム高速版で、日本語の確定後清書に Haas を使う |
 | `echo_delay_ms` | `0` | AECへ渡す再生→マイクの遅延ヒント（`0`は自動推定） |
 | `marker_hotkey` | `ctrl+shift+m` | マーカーのグローバルホットキー |
 | `summary_provider` | `none` | `none` / `ollama` / `claude` |

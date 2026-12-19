@@ -7,6 +7,10 @@ from ..asr.realtime import remove_cross_role_line_duplicates
 from ..asr.whisper import load_whisper_model
 from ..settings import load_app_settings, load_glossary
 
+# Backends built on FastJapaneseEnglishASR (Japanese/English only).
+FAST_BACKENDS = ("fast_ja_en", "haas_ja")
+POSTPROCESS_BACKENDS = ("whisper",) + FAST_BACKENDS
+
 def build_whisper_prompt(terms):
     """Build a Whisper initial_prompt (vocabulary bias) from canonical forms.
     Caps at ~80 terms / 400 chars to stay within the prompt token budget.
@@ -185,17 +189,26 @@ class _WhisperEngine:
 class _FastPostEngine:
     """Run the fast Japanese/English recognizers on recorded audio."""
 
-    def __init__(self, terms, report):
+    def __init__(self, terms, report, haas=False):
         from ..asr.fast import FastJapaneseEnglishASR
+        from ..asr.haas import haas_installed, haas_model_dir
         cfg = load_app_settings()
         replacements = {alias: term["form"] for term in terms
                         for alias in term.get("aliases", [])
                         if alias and alias != term["form"]}
-        report(None, "高速ASRモデルを読み込み中...")
+        haas_dir = ""
+        if haas:
+            if not haas_installed(MODELS_DIR):
+                raise RuntimeError(
+                    "Haas日本語モデルが未導入です。python src/setup_haas_asr.py を実行してください")
+            haas_dir = haas_model_dir(MODELS_DIR)
+        report(None, "Haas日本語モデルを読み込み中..." if haas else "高速ASRモデルを読み込み中...")
         self.model = FastJapaneseEnglishASR(
             MODELS_DIR,
-            threads=cfg.get("fast_asr_threads", 4), replacements=replacements)
-        self.name = "高速ASR (ReazonSpeech / Parakeet)"
+            threads=cfg.get("fast_asr_threads", 4), replacements=replacements,
+            haas_dir=haas_dir)
+        self.name = ("Haas-ja v1.5 4bit (日本語) / Parakeet (英語)" if haas
+                     else "高速ASR (ReazonSpeech / Parakeet)")
         self.report = report
 
     def transcribe(self, clip, lang, sr):
@@ -203,6 +216,8 @@ class _FastPostEngine:
             raise ValueError("高速ASRは日本語・英語のみに対応しています。後処理ASRをWhisperに変更してください。")
         session = self.model.clone_session()
         session.partials_enabled = False
+        if getattr(session, "haas", None) is not None:
+            session.haas_only_ja = True
         results = []
 
         def collect(events):
@@ -253,11 +268,11 @@ def transcribe_meeting(data, report, span=(0.10, 0.80), backend="whisper"):
     else:
         tracks = [(data["audio_file"], None)]
 
-    if backend == "fast_ja_en":
+    if backend in FAST_BACKENDS:
         if not data["auto_mode"] and data["language"] not in ("ja", "en"):
             raise ValueError(
                 "高速ASRは日本語・英語のみに対応しています。後処理ASRをWhisperに変更してください。")
-        engine = _FastPostEngine(terms, report)
+        engine = _FastPostEngine(terms, report, haas=backend == "haas_ja")
     elif backend == "whisper":
         engine = _WhisperEngine(prompt, report)
     else:
@@ -288,15 +303,15 @@ def transcribe_meeting(data, report, span=(0.10, 0.80), backend="whisper"):
         for start_sample, end_sample in windows:
             clip = audio[start_sample:end_sample]
             start_s = start_sample / sr
-            lang = ("auto" if auto_mode and backend == "fast_ja_en" else
+            lang = ("auto" if auto_mode and backend in FAST_BACKENDS else
                     engine.detect_language(clip) if auto_mode
                     else _lang_at(data["lang_segments"], start_s, default_lang))
-            if backend == "fast_ja_en" and lang not in ("ja", "en", "auto"):
+            if backend in FAST_BACKENDS and lang not in ("ja", "en", "auto"):
                 raise ValueError(
                     "高速ASRは日本語・英語のみに対応しています。後処理ASRをWhisperに変更してください。")
             report(base + per_track * (done / spoken),
                    f"{tag}文字起こし {done:.0f}/{spoken:.0f}秒 [{start_s:.0f}s〜] {lang}")
-            hint = None if backend == "fast_ja_en" and lang == "auto" else lang
+            hint = None if backend in FAST_BACKENDS and lang == "auto" else lang
             for offset, text, actual_lang in engine.transcribe(clip, hint, sr):
                 detected.add(actual_lang)
                 lines.append({"start": start_s + offset, "text": text,

@@ -12,7 +12,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="GijirokuStudio v2")
     parser.add_argument("--post-process", metavar="FOLDER",
         help="指定フォルダの音声を高精度文字起こしし、スクリーンショットと統合したMarkdownを出力")
-    parser.add_argument("--postprocess-backend", choices=("fast_ja_en", "whisper"),
+    parser.add_argument("--postprocess-backend", choices=("fast_ja_en", "haas_ja", "whisper"),
         help="後処理の文字起こし方式（未指定なら設定画面の選択を使用）")
     parser.add_argument("--import-video", metavar="VIDEO",
         help="動画から音声を抽出し、文字起こしと議事録を生成")

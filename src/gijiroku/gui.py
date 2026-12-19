@@ -60,6 +60,10 @@ REALTIME_BACKENDS = [
     ("従来（faster-whisper）", "whisper"),
 ]
 
+POSTPROCESS_BACKENDS = REALTIME_BACKENDS + [
+    ("高精度 日本語（Haas）/英語（Parakeet）", "haas_ja"),
+]
+
 CAPTION_MODES = (
     ("途中＋確定", "both"),
     ("途中のみ（確定なし）", "partial_only"),
@@ -336,6 +340,7 @@ class MeetingRecorderGUI:
         self.REALTIME_BACKEND = "fast_ja_en"
         self.POSTPROCESS_BACKEND = "whisper"
         self.FAST_ASR_THREADS = 4
+        self.HAAS_REFINE = False
         self.RECORD_MICROPHONE = True
         self.TRANSLATION_ENABLED = False
         self.TRANSLATION_MODEL = DEFAULT_TRANSLATION_MODEL
@@ -392,6 +397,7 @@ class MeetingRecorderGUI:
                     "postprocess_backend", self.POSTPROCESS_BACKEND))
                 self.FAST_ASR_THREADS = int(s.get(
                     "fast_asr_threads", self.FAST_ASR_THREADS))
+                self.HAAS_REFINE = bool(s.get("haas_refine", self.HAAS_REFINE))
                 self.TRANSLATION_MODEL = str(s.get(
                     "translation_model", self.TRANSLATION_MODEL))
                 self.TRANSLATION_THREADS = max(1, int(s.get(
@@ -434,6 +440,7 @@ class MeetingRecorderGUI:
                 "realtime_caption_mode": self.REALTIME_CAPTION_MODE,
                 "postprocess_backend": self.POSTPROCESS_BACKEND,
                 "fast_asr_threads": self.FAST_ASR_THREADS,
+                "haas_refine": self.HAAS_REFINE,
                 "translation_model": self.TRANSLATION_MODEL,
                 "translation_threads": self.TRANSLATION_THREADS,
                 "echo_delay_ms": self.ECHO_DELAY_MS,
@@ -976,10 +983,12 @@ class MeetingRecorderGUI:
     def _preload_model(self):
         backend = self.REALTIME_BACKEND
         device, compute = self.WHISPER_DEVICE, self.WHISPER_COMPUTE
+        haas = self.HAAS_REFINE
 
         def _ready(model, message):
-            if (backend, device, compute) == (
-                    self.REALTIME_BACKEND, self.WHISPER_DEVICE, self.WHISPER_COMPUTE):
+            if (backend, device, compute, haas) == (
+                    self.REALTIME_BACKEND, self.WHISPER_DEVICE, self.WHISPER_COMPUTE,
+                    self.HAAS_REFINE):
                 self._preloaded_transcriber = model
                 self._log(message)
 
@@ -993,7 +1002,8 @@ class MeetingRecorderGUI:
                     hotwords, replacements = self._prepare_fast_glossary(model_dir)
                     model = FastJapaneseEnglishASR(
                         model_dir, threads=self.FAST_ASR_THREADS,
-                        hotwords_file=hotwords, replacements=replacements)
+                        hotwords_file=hotwords, replacements=replacements,
+                        haas_dir=self._haas_refine_dir())
                     self.root.after(0, _ready, model, "高速日本語/英語モデル読み込み完了")
                 else:
                     self.root.after(0, self._log,
@@ -1004,6 +1014,19 @@ class MeetingRecorderGUI:
             except Exception as e:
                 self.root.after(0, self._log, f"[事前読み込みエラー] {e}")
         threading.Thread(target=_load, daemon=True).start()
+
+    def _haas_refine_dir(self):
+        """Haas model folder for the Japanese refine pass, or "" to use ReazonSpeech."""
+        if not self.HAAS_REFINE:
+            return ""
+        from .asr.haas import haas_installed, haas_model_dir
+        if not haas_installed(MODELS_DIR):
+            self.root.after(0, self._log,
+                "[Haas] モデル未導入のため清書はReazonSpeechで行います"
+                "（python src/setup_haas_asr.py で導入）")
+            return ""
+        self.root.after(0, self._log, "日本語の清書にHaasを使用")
+        return haas_model_dir(MODELS_DIR)
 
     @staticmethod
     def _prepare_fast_glossary(model_dir):
@@ -1676,16 +1699,22 @@ class MeetingRecorderGUI:
             values=[label for label, _ in REALTIME_BACKENDS])
         combo_rt.grid(row=7, column=1, columnspan=2, padx=(10, 0), pady=(10, 4))
         combo_rt.current(current_rt)
-        ttk.Label(frame, text="※ 高速版の初回導入: python src/setup_fast_asr.py",
-            font=("BIZ UDゴシック", 8), foreground="#6b7280").grid(
-            row=8, column=0, columnspan=3, sticky="w")
+        rt_notes = ttk.Frame(frame)
+        rt_notes.grid(row=8, column=0, columnspan=3, sticky="w")
+        ttk.Label(rt_notes, text="※ 高速版の初回導入: python src/setup_fast_asr.py",
+            font=("BIZ UDゴシック", 8), foreground="#6b7280").pack(anchor="w")
+        var_haas = tk.BooleanVar(value=self.HAAS_REFINE)
+        ttk.Checkbutton(rt_notes, text="日本語の清書（確定後の補正）に高精度なHaasを使う",
+            variable=var_haas).pack(anchor="w")
+        ttk.Label(rt_notes, text="※ 高速版のみ。初回導入: python src/setup_haas_asr.py（約330MB）",
+            font=("BIZ UDゴシック", 8), foreground="#6b7280").pack(anchor="w")
 
         ttk.Label(frame, text="後処理ASR:").grid(
             row=9, column=0, sticky="w", pady=(10, 4))
-        current_post = next((i for i, (_, v) in enumerate(REALTIME_BACKENDS)
+        current_post = next((i for i, (_, v) in enumerate(POSTPROCESS_BACKENDS)
                              if v == self.POSTPROCESS_BACKEND), 1)
         combo_post = ttk.Combobox(frame, width=32, state="readonly",
-            values=[label for label, _ in REALTIME_BACKENDS])
+            values=[label for label, _ in POSTPROCESS_BACKENDS])
         combo_post.grid(row=9, column=1, columnspan=2, padx=(10, 0), pady=(10, 4))
         combo_post.current(current_post)
 
@@ -1737,19 +1766,22 @@ class MeetingRecorderGUI:
 
         def _ok():
             old_backend = self.REALTIME_BACKEND
+            old_haas = self.HAAS_REFINE
             self.DHASH_THRESHOLD = var_dhash.get()
             self.AUDIO_GAIN = var_gain.get()
             self.JPEG_QUALITY = var_jpeg.get()
             self.CAPTURE_MAX_EDGE = var_edge.get()
             self.OCR_ENABLED = var_ocr.get()
             self.REALTIME_BACKEND = REALTIME_BACKENDS[combo_rt.current()][1]
-            self.POSTPROCESS_BACKEND = REALTIME_BACKENDS[combo_post.current()][1]
+            self.POSTPROCESS_BACKEND = POSTPROCESS_BACKENDS[combo_post.current()][1]
+            self.HAAS_REFINE = var_haas.get()
             self.TRANSLATION_MODEL = TRANSLATION_MODELS[combo_translation.current()][1]
             device_changed = self.WHISPER_DEVICE != device_var.get()
             if device_changed:
                 self.WHISPER_DEVICE = device_var.get()
                 self.WHISPER_COMPUTE = "float16" if self.WHISPER_DEVICE == "cuda" else "int8"
-            if old_backend != self.REALTIME_BACKEND or device_changed:
+            if (old_backend != self.REALTIME_BACKEND or device_changed
+                    or old_haas != self.HAAS_REFINE):
                 self._preloaded_transcriber = None
             self.SUMMARY_PROVIDER = SUMMARY_PROVIDERS[combo_prov.current()][1]
             self.SUMMARY_MODEL = entry_model.get().strip()
@@ -2861,7 +2893,8 @@ class MeetingRecorderGUI:
                     hotwords, replacements = self._prepare_fast_glossary(model_dir)
                     self.transcriber = FastJapaneseEnglishASR(
                         model_dir, threads=self.FAST_ASR_THREADS,
-                        hotwords_file=hotwords, replacements=replacements)
+                        hotwords_file=hotwords, replacements=replacements,
+                        haas_dir=self._haas_refine_dir())
                 else:
                     self.root.after(0, self._log,
                         f"文字起こしモデルを読み込み中... ({self.REALTIME_WHISPER_MODEL})")
