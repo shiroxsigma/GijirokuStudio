@@ -11,7 +11,7 @@
 - **スライド自動キャプチャ** — 5秒ごとに画面変化（dHash）を検知し、切り替わった瞬間だけ JPEG で保存。手動キャプチャも可能
 - **キャプチャ範囲の指定** — ドラッグで資料領域だけを切り出し。誤検知が減り、OCR 精度とファイルサイズも改善
 - **⭐ マーカー** — 会議中に「今の重要」をワンボタン／グローバルホットキーで記録。議事録でハイライトされ、AI要約でも優先される
-- **リアルタイム文字起こし（高負荷モード）** — 高速なReazonSpeech（日英）または faster-whisper を選択可能
+- **リアルタイム文字起こし（高負荷モード）** — 高速なReazonSpeech（日英）・高精度日本語ASR（Haas/Parakeet）・faster-whisper を選択可能
 - **リアルタイム話者分離** — マイクとスピーカーを別々に認識し、暫定字幕から最終HTMLまで「自分 / 相手」を維持
 - **英語→日本語のローカル字幕翻訳** — 日英の自動判定を維持し、英語の確定字幕だけを翻訳。横長GUIの左列に原文、右列に日本語訳と日本語の発言を、同じ時刻・話者・順序で表示
 - **議事録の自動生成（後処理）** — 高速ASR（日英）・高精度日本語ASR（Haas）・Whisper から選択して再文字起こし → スライドOCR → AI要約 → Markdown / HTML / DOCX 出力
@@ -87,8 +87,11 @@ Pipenvでの `.venv` の作成、`Pipfile.lock` の `default`・`local` に固�
 
 - **後処理**: 設定の「後処理ASR」で「高精度 日本語（Haas）/英語（Parakeet）」を選択（CLIは `--postprocess-backend haas_ja`）。
   日本語は Haas、英語は Parakeet で認識します。
-- **リアルタイム**: 「日本語の清書（確定後の補正）に高精度なHaasを使う」をON。途中字幕・最初の確定字幕は
-  高速な ReazonSpeech のまま、発話の切れ目の清書だけを Haas で置き換えます。
+- **リアルタイム（直接 Haas）**: 設定の「リアルタイムASR」で「高精度 日本語（Haas）/英語（Parakeet）」を選択。
+  日本語の途中字幕（1.5秒間隔・直近5秒窓）と確定字幕の両方を Haas で直接認識します（英語は Parakeet）。
+- **リアルタイム（ReazonSpeech + Haas 清書）**: リアルタイムASRは「高速 日本語/英語（ReazonSpeech）」のまま、
+  「日本語の清書（確定後の補正）に高精度なHaasを使う」をONにすると、途中字幕・最初の確定字幕は
+  高速な ReazonSpeech、発話の切れ目の清書だけを Haas で置き換えます。
 - Haas はタイムスタンプ・ホットワードに非対応です。時刻は区間単位で付き、用語辞書は置換として適用されます。
 
 手動で導入する場合:
@@ -341,7 +344,7 @@ pipenv run python src/main.py --import-video "D:\Videos\meeting.mp4" --video-sna
 | `whisper_device` | `cpu` | `cpu` / `cuda`（NVIDIA GPU） |
 | `whisper_compute` | `int8` | CPU=`int8`、CUDA=`float16` など |
 | `realtime_whisper_model` | `base` | 高負荷モードのリアルタイム文字起こし用モデル |
-| `realtime_backend` | `fast_ja_en` | `fast_ja_en`（高速な日英）/ `whisper`（従来方式） |
+| `realtime_backend` | `fast_ja_en` | `fast_ja_en`（高速な日英）/ `haas_ja`（高精度 日本語Haas・英語Parakeet）/ `whisper`（従来方式） |
 | `realtime_caption_mode` | `both` | 原文欄の字幕表示。`both`（途中＋確定）/ `partial_only`（途中のみ）/ `final_only`（確定のみ） |
 | `postprocess_backend` | `whisper` | 後処理の文字起こし方式。`fast_ja_en`・`haas_ja` は日本語・英語のみ |
 | `fast_asr_threads` | `4` | 高速な日英文字起こしに使うCPUスレッド数 |

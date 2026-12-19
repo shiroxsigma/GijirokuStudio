@@ -60,11 +60,11 @@ SUMMARY_PROVIDERS = [
 REALTIME_BACKENDS = [
     ("高速 日本語/英語（ReazonSpeech）", "fast_ja_en"),
     ("従来（faster-whisper）", "whisper"),
-]
-
-POSTPROCESS_BACKENDS = REALTIME_BACKENDS + [
     ("高精度 日本語（Haas）/英語（Parakeet）", "haas_ja"),
 ]
+
+FAST_REALTIME_BACKENDS = ("fast_ja_en", "haas_ja")
+POSTPROCESS_BACKENDS = REALTIME_BACKENDS
 
 CAPTION_MODES = (
     ("途中＋確定", "both"),
@@ -1006,17 +1006,12 @@ class MeetingRecorderGUI:
 
         def _load():
             try:
-                if backend == "fast_ja_en":
-                    from .asr.fast import FastJapaneseEnglishASR
-                    self.root.after(0, self._log,
-                        "高速日本語/英語モデルを事前読み込み中...")
-                    model_dir = MODELS_DIR
-                    hotwords, replacements = self._prepare_fast_glossary(model_dir)
-                    model = FastJapaneseEnglishASR(
-                        model_dir, threads=self.FAST_ASR_THREADS,
-                        hotwords_file=hotwords, replacements=replacements,
-                        haas_dir=self._haas_refine_dir())
-                    self.root.after(0, _ready, model, "高速日本語/英語モデル読み込み完了")
+                if backend in FAST_REALTIME_BACKENDS:
+                    label = ("高精度 日本語（Haas）/英語モデル"
+                             if backend == "haas_ja" else "高速日本語/英語モデル")
+                    self.root.after(0, self._log, f"{label}を事前読み込み中...")
+                    model = self._build_fast_asr(backend)
+                    self.root.after(0, _ready, model, f"{label}読み込み完了")
                 else:
                     self.root.after(0, self._log,
                         f"文字起こしモデルを事前読み込み中... ({self.REALTIME_WHISPER_MODEL})")
@@ -1026,6 +1021,24 @@ class MeetingRecorderGUI:
             except Exception as e:
                 self.root.after(0, self._log, f"[事前読み込みエラー] {e}")
         threading.Thread(target=_load, daemon=True).start()
+
+    def _build_fast_asr(self, backend):
+        from .asr.fast import FastJapaneseEnglishASR
+        model_dir = MODELS_DIR
+        hotwords, replacements = self._prepare_fast_glossary(model_dir)
+        if backend == "haas_ja":
+            from .asr.haas import haas_installed, haas_model_dir
+            if not haas_installed(MODELS_DIR):
+                raise RuntimeError(
+                    "Haas日本語モデルが未導入です。python src/setup_haas_asr.py を実行してください")
+            return FastJapaneseEnglishASR(
+                model_dir, threads=self.FAST_ASR_THREADS,
+                hotwords_file=hotwords, replacements=replacements,
+                haas_dir=haas_model_dir(MODELS_DIR), haas_live=True)
+        return FastJapaneseEnglishASR(
+            model_dir, threads=self.FAST_ASR_THREADS,
+            hotwords_file=hotwords, replacements=replacements,
+            haas_dir=self._haas_refine_dir())
 
     def _haas_refine_dir(self):
         """Haas model folder for the Japanese refine pass, or "" to use ReazonSpeech."""
@@ -1865,7 +1878,8 @@ class MeetingRecorderGUI:
         var_haas = tk.BooleanVar(value=self.HAAS_REFINE)
         ttk.Checkbutton(rt_notes, text="日本語の清書（確定後の補正）に高精度なHaasを使う",
             variable=var_haas).pack(anchor="w")
-        ttk.Label(rt_notes, text="※ 高速版のみ。初回導入: python src/setup_haas_asr.py（約330MB）",
+        ttk.Label(rt_notes,
+            text="※ ReazonSpeech選択時のみ。Haas選択時は途中・確定も直接Haasを使用（初回: python src/setup_haas_asr.py）",
             font=("BIZ UDゴシック", 8), foreground="#6b7280").pack(anchor="w")
 
         ttk.Label(frame, text="後処理ASR:").grid(
@@ -2336,7 +2350,7 @@ class MeetingRecorderGUI:
         n_mic = sum(1 for d in selected if d["kind"] == "mic")
         n_spk = sum(1 for d in selected if d["kind"] == "speaker")
         separate = n > 1 and n_mic >= 1 and n_spk >= 1
-        if mode_full and self.REALTIME_BACKEND == "fast_ja_en":
+        if mode_full and self.REALTIME_BACKEND in FAST_REALTIME_BACKENDS:
             if separate:
                 self.transcribe_role_queues = {
                     role: AudioBacklogQueue(400, self.TARGET_RATE, self.TRANSCRIBE_RATE)
@@ -2513,7 +2527,7 @@ class MeetingRecorderGUI:
                 f.write("TRANSCRIPTION_FILE=transcription.txt\n")
                 f.write(f"REALTIME_BACKEND={ctx['realtime_backend']}\n")
                 f.write(f"REALTIME_ROLE_SEPARATION={'true' if ctx['realtime_roles'] else 'false'}\n")
-                if ctx['realtime_backend'] == "fast_ja_en":
+                if ctx['realtime_backend'] in FAST_REALTIME_BACKENDS:
                     f.write("REFINED_TRANSCRIPTION_FILE=transcription_refined.txt\n")
                     f.write("FINAL_TRANSCRIPTION_FILE=transcription_final.txt\n")
                     f.write("FINAL_TRANSCRIPTION_HTML=transcription_final.html\n")
@@ -3045,15 +3059,12 @@ class MeetingRecorderGUI:
                 self._preloaded_transcriber = None
                 self.root.after(0, self._log, "事前読み込み済みモデルを使用")
             else:
-                if self.REALTIME_BACKEND == "fast_ja_en":
-                    from .asr.fast import FastJapaneseEnglishASR
-                    self.root.after(0, self._log, "高速日本語/英語モデルを読み込み中...")
-                    model_dir = MODELS_DIR
-                    hotwords, replacements = self._prepare_fast_glossary(model_dir)
-                    self.transcriber = FastJapaneseEnglishASR(
-                        model_dir, threads=self.FAST_ASR_THREADS,
-                        hotwords_file=hotwords, replacements=replacements,
-                        haas_dir=self._haas_refine_dir())
+                if self.REALTIME_BACKEND in FAST_REALTIME_BACKENDS:
+                    label = ("高精度 日本語（Haas）/英語モデル"
+                             if self.REALTIME_BACKEND == "haas_ja"
+                             else "高速日本語/英語モデル")
+                    self.root.after(0, self._log, f"{label}を読み込み中...")
+                    self.transcriber = self._build_fast_asr(self.REALTIME_BACKEND)
                 else:
                     self.root.after(0, self._log,
                         f"文字起こしモデルを読み込み中... ({self.REALTIME_WHISPER_MODEL})")
@@ -3069,7 +3080,7 @@ class MeetingRecorderGUI:
             self._leakage_guard = PartialLeakageGuard()
             self._asr_backlog_check = None
             self._asr_load_level = 0
-            if self.REALTIME_BACKEND == "fast_ja_en" and self.transcribe_role_queues:
+            if self.REALTIME_BACKEND in FAST_REALTIME_BACKENDS and self.transcribe_role_queues:
                 base = self.transcriber
                 self.transcriber = {
                     ROLE_SELF: base,
@@ -3080,14 +3091,15 @@ class MeetingRecorderGUI:
 
             self.transcription_file = open(
                 os.path.join(dir_name, "transcription.txt"), "w", encoding="utf-8")
-            if self.REALTIME_BACKEND == "fast_ja_en":
+            if self.REALTIME_BACKEND in FAST_REALTIME_BACKENDS:
                 self.refined_transcription_file = open(
                     os.path.join(dir_name, "transcription_refined.txt"),
                     "w", encoding="utf-8")
             self._transcribe_start = time.time()
             self._start_translation(dir_name)
             self.root.after(0, self._log, "文字起こしスレッド起動")
-            loop = (self._transcribe_fast_loop if self.REALTIME_BACKEND == "fast_ja_en"
+            loop = (self._transcribe_fast_loop
+                    if self.REALTIME_BACKEND in FAST_REALTIME_BACKENDS
                     else self._transcribe_loop)
             self._transcribe_thread = threading.Thread(target=loop, daemon=True)
             self._transcribe_thread.start()

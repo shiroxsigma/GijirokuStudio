@@ -3,7 +3,8 @@
 Pipeline: Silero VAD -> early Whisper LID -> ReazonSpeech (ja) / Parakeet
 (en), with partial drafts, Japanese punctuation, and an idle-time refine pass.
 With haas_dir, the Japanese refine pass uses Haas-ja v1.5 instead of
-ReazonSpeech (drafts and first finals stay on the faster ReazonSpeech).
+ReazonSpeech (drafts and first finals stay on the faster ReazonSpeech); with
+haas_live=True, Japanese partials and finals also run directly on Haas-ja.
 """
 from __future__ import annotations
 
@@ -36,14 +37,19 @@ class FastJapaneseEnglishASR:
     window_size = 512
     partial_every = 1.0
     partial_window = 8.0
+    haas_partial_every = 1.5
+    haas_partial_window = 5.0
     refine_gap = 2.0
     refine_max = 25.0
     haas = None
+    haas_live = False
 
     def __init__(self, models_dir: str, threads: int = 4,
                  min_silence: float = 0.35, max_speech: float = 12.0,
                  hotwords_file: str = "", replacements: dict | None = None,
-                 haas_dir: str = ""):
+                 haas_dir: str = "", haas_live: bool = False):
+        if haas_live and not haas_dir:
+            raise ValueError("haas_live には haas_dir が必要です")
         try:
             import sherpa_onnx
         except ImportError as exc:
@@ -59,6 +65,7 @@ class FastJapaneseEnglishASR:
         from .punct import JapanesePunctuator
         self.punctuator = JapanesePunctuator(
             os.path.join(models_dir, "mojicast-punct-onnx"), self.threads)
+        self.haas_live = bool(haas_live)
         if haas_dir:
             from .haas import HaasJapaneseASR
             self.haas = HaasJapaneseASR(haas_dir, threads=self.threads)
@@ -71,6 +78,8 @@ class FastJapaneseEnglishASR:
         self._identify(silence)
         self._decode(self.reazon, silence, "ja", punctuate=False)
         self._decode(self.parakeet, silence, "en", punctuate=False)
+        if self.haas_live and self.haas is not None:
+            self.haas.transcribe(silence)
 
     def _make_vad(self):
         vad_path = self._required(os.path.join(self.models_dir, "silero_vad.onnx"), "VAD")
@@ -108,7 +117,7 @@ class FastJapaneseEnglishASR:
         other = self.__class__.__new__(self.__class__)
         for name in ("sherpa", "models_dir", "threads", "hotwords_file",
                      "replacements", "reazon", "parakeet", "lid", "punctuator",
-                     "haas", "_min_silence", "_max_speech"):
+                     "haas", "haas_live", "_min_silence", "_max_speech"):
             setattr(other, name, getattr(self, name))
         other._init_session()
         return other
@@ -218,7 +227,15 @@ class FastJapaneseEnglishASR:
         self._partial_prev = text
         return FastASREvent("partial", text, lang, stable_text=self._partial_stable)
 
+    def _decode_haas(self, samples) -> str:
+        text = self.haas.transcribe(samples)
+        for wrong, right in self.replacements.items():
+            text = text.replace(wrong, right)
+        return text
+
     def _decode_lang(self, samples, lang, punctuate=True):
+        if lang == "ja" and self.haas_live and self.haas is not None:
+            return self._decode_haas(samples)
         rec = self.parakeet if lang == "en" else self.reazon
         return self._decode(rec, samples, lang, punctuate)
 
@@ -252,8 +269,11 @@ class FastJapaneseEnglishASR:
         fast = " ".join(x[3] for x in group if x[3])
         event = FastASREvent("refine", fast, lang, group[0][0], last_end)
         samples = None
-        # Do not destroy genuine code-switching by forcing a majority model.
-        if len(set(langs)) == 1:
+        # Do not destroy genuine code-switching by forcing a majority model,
+        # and avoid re-decoding a single utterance already decoded by Haas.
+        if (len(set(langs)) == 1
+                and not (self.haas_live and self.haas is not None
+                         and lang == "ja" and len(group) == 1)):
             slice_start = min(group[0][0],
                               max(self._last_refined_end, group[0][0] - self.sample_rate))
             samples = self._history_slice(slice_start, last_end)
@@ -279,10 +299,7 @@ class FastJapaneseEnglishASR:
     def _decode_refine(self, samples, lang):
         if lang != "ja" or self.haas is None:
             return self._decode_lang(samples, lang)
-        text = self.haas.transcribe(samples)
-        for wrong, right in self.replacements.items():
-            text = text.replace(wrong, right)
-        return text
+        return self._decode_haas(samples)
 
     def _refine_event(self, event, samples):
         if samples is not None:
@@ -392,12 +409,17 @@ class FastJapaneseEnglishASR:
                 if lang_hint not in ("ja", "en") and self._early_lang is None \
                         and len(cur) >= 2 * self.sample_rate:
                     self._early_lang = self._identify(cur)
+                lang = (lang_hint if lang_hint in ("ja", "en")
+                        else (self._early_lang or self._last_lang or "ja"))
+                use_haas_partial = (self.haas_live and self.haas is not None
+                                    and lang == "ja")
+                p_every = self.haas_partial_every if use_haas_partial else self.partial_every
+                p_window = self.haas_partial_window if use_haas_partial else self.partial_window
                 if (self.partials_enabled
-                        and self._audio_pos - self._last_partial >= self.partial_every * self.sample_rate
+                        and self._audio_pos - self._last_partial >= p_every * self.sample_rate
                         and len(cur) >= self.sample_rate // 2):
                     self._last_partial = self._audio_pos
-                    draft = cur[-int(self.partial_window * self.sample_rate):]
-                    lang = lang_hint if lang_hint in ("ja", "en") else (self._early_lang or self._last_lang or "ja")
+                    draft = cur[-int(p_window * self.sample_rate):]
                     text = self._decode_lang(draft, lang, punctuate=False)
                     if text:
                         events.append(self._partial_event(text, lang))

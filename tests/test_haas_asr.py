@@ -67,12 +67,85 @@ class HaasRefineTests(unittest.TestCase):
     def test_cloned_role_session_shares_haas(self):
         haas = Mock()
         session = self.make_session(haas)
+        session.haas_live = True
         for name in ("sherpa", "models_dir", "threads", "hotwords_file", "reazon",
                      "parakeet", "lid", "punctuator", "_min_silence", "_max_speech"):
             setattr(session, name, None)
         with patch.object(FastJapaneseEnglishASR, "_make_vad", lambda self: Mock()):
             clone = session.clone_session()
         self.assertIs(clone.haas, haas)
+        self.assertTrue(clone.haas_live)
+
+    def test_realtime_haas_backend_is_registered(self):
+        from gijiroku.gui import FAST_REALTIME_BACKENDS, REALTIME_BACKENDS
+        self.assertIn("haas_ja", [value for _, value in REALTIME_BACKENDS])
+        self.assertIn("haas_ja", FAST_REALTIME_BACKENDS)
+
+    def test_haas_live_uses_haas_for_japanese_partials_and_finals(self):
+        from types import SimpleNamespace
+        haas = Mock()
+        haas.transcribe.return_value = "ぎじろくスタジオの途中字幕。"
+        session = self.make_session(haas)
+        session.haas_live = True
+        session.replacements = {"ぎじろくスタジオ": "GijirokuStudio"}
+        # Restore real _decode_lang so haas_live routing is exercised directly.
+        session._decode_lang = FastJapaneseEnglishASR._decode_lang.__get__(session)
+        session._decode = Mock(return_value="should not be used")
+        session.reazon = Mock()
+        session.parakeet = Mock()
+
+        sr = SAMPLE_RATE
+        chunk = np.zeros(session.window_size, dtype=np.float32)
+        session.vad.is_speech_detected.return_value = True
+        session.vad.current_segment = SimpleNamespace(
+            samples=np.ones(8 * sr, dtype=np.float32) * 0.1)
+
+        partials = []
+        # 65 chunks ~= 2.08 s -> at 1.5 s cadence only 1 Japanese partial should fire.
+        for _ in range(65):
+            partials.extend(session.accept(chunk, lang_hint="ja"))
+
+        self.assertEqual(len(partials), 1)
+        self.assertEqual(partials[0].kind, "partial")
+        self.assertEqual(partials[0].text, "GijirokuStudioの途中字幕。")
+        # Partial draft window is capped to haas_partial_window (5.0 s).
+        passed_audio = haas.transcribe.call_args.args[0]
+        self.assertEqual(len(passed_audio), int(session.haas_partial_window * sr))
+        session._decode.assert_not_called()
+
+        # English partials keep using Parakeet without invoking Haas.
+        haas.transcribe.reset_mock()
+        session._decode.return_value = "english draft"
+        session._last_partial = 0
+        en_events = session.accept(chunk, lang_hint="en")
+        self.assertEqual([(e.kind, e.language, e.text) for e in en_events],
+                         [("partial", "en", "english draft")])
+        haas.transcribe.assert_not_called()
+        session._decode.assert_called_once()
+
+    def test_haas_live_single_utterance_refine_skips_redundant_haas_call(self):
+        haas = Mock()
+        haas.transcribe.return_value = "単発の発話です。"
+        session = self.make_session(haas)
+        session.haas_live = True
+        sr = SAMPLE_RATE
+        session._push_history(np.zeros(3 * sr, dtype=np.float32))
+        session._group = [(sr, 2 * sr, "ja", "単発の発話です。")]
+
+        events = session._refine(force=True)
+        self.assertEqual(len(events), 1)
+        self.assertEqual((events[0].kind, events[0].text), ("refine", "単発の発話です。"))
+        haas.transcribe.assert_not_called()
+
+        # Multiple utterances in one group are refined together with Haas.
+        session._group = [
+            (sr, 2 * sr, "ja", "一つ目。"),
+            (2 * sr, 3 * sr, "ja", "二つ目。"),
+        ]
+        haas.transcribe.return_value = "一つ目と二つ目をまとめた清書。"
+        events = session._refine(force=True)
+        self.assertEqual(events[0].text, "一つ目と二つ目をまとめた清書。")
+        haas.transcribe.assert_called_once()
 
     def test_postprocess_backend_is_registered(self):
         self.assertIn("haas_ja", POSTPROCESS_BACKENDS)
