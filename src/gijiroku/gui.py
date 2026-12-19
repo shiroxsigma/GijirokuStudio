@@ -313,6 +313,12 @@ class MeetingRecorderGUI:
         self._recording_selected_audio = None
         self.transcribe_queue = None
         self.transcribe_role_queues = {}
+        self._transcribe_stop_event = threading.Event()
+        self._transcribe_lock = threading.Lock()
+        self._transcribe_offset_samples = 0
+        self._recording_used_realtime = False
+        self._recording_separate = False
+        self._audio_reconfig_queue = None
         self._audio_finished = threading.Event()
         self._leakage_guard = PartialLeakageGuard()
         self._asr_backlog_check = None
@@ -558,6 +564,11 @@ class MeetingRecorderGUI:
         self.btn_select_meeting_audio = ttk.Button(audio_btn_row, text="🔊 全スピーカー＋ヘッドセットマイク",
             command=self._select_meeting_audio)
         self.btn_select_meeting_audio.pack(side="left", padx=(6, 0))
+        audio_apply_row = ttk.Frame(audio_frame)
+        audio_apply_row.pack(anchor="w", pady=(3, 0))
+        self.btn_apply_audio = ttk.Button(audio_apply_row, text="✔ 選択中のデバイスを録音に反映",
+            command=self._apply_live_audio_devices, state="disabled")
+        self.btn_apply_audio.pack(side="left")
 
         ttk.Label(frame_set, text="動作モード:").grid(row=3, column=0, sticky="w", pady=2)
         self.combo_mode = ttk.Combobox(frame_set, width=32, state="readonly",
@@ -875,21 +886,40 @@ class MeetingRecorderGUI:
         if chosen_mic is not None:
             self.listbox_audio.selection_set(chosen_mic)
 
+    @staticmethod
+    def _audio_device_slot_key(dev):
+        stable_name = re.sub(r"\(\s*\d+\s*-\s*", "(", dev["name"]).casefold().strip()
+        return dev["kind"], stable_name, dev.get("api", "")
+
+    def _restore_listbox_selection(self, target_devices):
+        """Select entries matching target_devices in the refreshed listbox."""
+        self.listbox_audio.selection_clear(0, tk.END)
+        remaining = list(enumerate(self._audio_devices))
+        for old in target_devices:
+            old_key = self._audio_device_slot_key(old)
+            match = next(((i, dev) for i, dev in remaining
+                          if self._audio_device_slot_key(dev) == old_key), None)
+            if match is not None:
+                self.listbox_audio.selection_set(match[0])
+                remaining.remove(match)
+
     def _refresh_audio_devices(self):
-        if self.is_recording:
-            return  # devices are locked while recording
+        previous = (list(self._recording_selected_audio or [])
+                    if self.is_recording else None)
         self._enumerate_audio_devices()
         self._populate_audio_listbox()
+        if previous:
+            self._restore_listbox_selection(previous)
         n_spk = sum(1 for d in self._audio_devices if d["kind"] == "speaker")
         n_mic = sum(1 for d in self._audio_devices if d["kind"] == "mic")
         self._log(f"オーディオデバイス再検出: スピーカー{n_spk} / マイク{n_mic}")
 
-    def _select_meeting_audio(self):
+    def _select_meeting_audio(self, *, apply_live=True):
         """Select all speaker loopbacks and one default microphone."""
-        if self.is_recording:
-            return
         self._populate_audio_listbox()
         self._log("全スピーカーと対応するヘッドセット（なければ既定）のマイク1台を選択しました")
+        if apply_live and self.is_recording:
+            self._apply_live_audio_devices()
 
     def _normalize_all_audio_selection(self):
         """Treat selecting every endpoint as a request for meeting audio.
@@ -900,8 +930,23 @@ class MeetingRecorderGUI:
         """
         if (len(self._audio_devices) > 2 and
                 len(self.listbox_audio.curselection()) == len(self._audio_devices)):
-            self._select_meeting_audio()
+            self._select_meeting_audio(apply_live=False)
             self._log("全候補の選択からマイクだけヘッドセットまたは既定の1台に整理しました")
+
+    def _apply_live_audio_devices(self):
+        """Apply updated speaker/microphone selections without stopping recording."""
+        if not self.is_recording or self._audio_reconfig_queue is None:
+            return
+        self._normalize_all_audio_selection()
+        selected = self._selected_audio_devices()
+        if not selected:
+            messagebox.showwarning("音声デバイス未選択",
+                "録音するオーディオデバイスを1つ以上選択してください。")
+            return
+        self._audio_reconfig_queue.put([dict(d) for d in selected])
+        self._log("録音デバイスの切替を反映中: " + " / ".join(
+            f"{'スピーカー' if d['kind'] == 'speaker' else 'マイク'}={d['name']}"
+            for d in selected))
 
     def _selected_audio_devices(self):
         """Return list of device dicts currently selected in the Listbox."""
@@ -989,8 +1034,55 @@ class MeetingRecorderGUI:
     def _on_mode_changed(self, _=None):
         is_full = self.combo_mode.current() == 1
         self._set_transcript_enabled(is_full)
-        if is_full and self._preloaded_transcriber is None:
+        if self.is_recording:
+            threading.Thread(
+                target=self._switch_live_transcription, args=(is_full,),
+                daemon=True).start()
+        elif is_full and self._preloaded_transcriber is None:
             self._preload_model()
+
+    def _setup_transcribe_queues(self, separate):
+        if self.REALTIME_BACKEND in FAST_REALTIME_BACKENDS:
+            if separate:
+                self.transcribe_queue = None
+                self.transcribe_role_queues = {
+                    role: AudioBacklogQueue(400, self.TARGET_RATE, self.TRANSCRIBE_RATE)
+                    for role in (ROLE_SELF, ROLE_OTHER)
+                }
+            else:
+                self.transcribe_role_queues = {}
+                self.transcribe_queue = AudioBacklogQueue(
+                    400, self.TARGET_RATE, self.TRANSCRIBE_RATE)
+        else:
+            self.transcribe_role_queues = {}
+            self.transcribe_queue = queue.Queue(maxsize=400)
+
+    def _switch_live_transcription(self, enable):
+        with self._transcribe_lock:
+            if enable:
+                if not self.is_recording or not self._recording_dir:
+                    return
+                if self._transcribe_thread is not None:
+                    return
+                offset_sec = max(0.0, time.time() - self._record_start)
+                self._transcribe_offset_samples = round(offset_sec * self.TRANSCRIBE_RATE)
+                self._setup_transcribe_queues(self._recording_separate)
+                append = self._recording_used_realtime
+                self._transcription_start(self._recording_dir, append=append)
+                if self._transcribe_thread is not None:
+                    self._recording_used_realtime = True
+                    self.root.after(0, self._log, "録音中にリアルタイム文字起こしを開始しました")
+                else:
+                    self.transcribe_queue = None
+                    self.transcribe_role_queues = {}
+            else:
+                if self._transcribe_thread is None:
+                    return
+                self.transcribe_queue = None
+                self.transcribe_role_queues = {}
+                self._transcribe_stop_event.set()
+                self._transcription_stop(write_final=False)
+                self.root.after(0, self._log, "録音中にリアルタイム文字起こしを停止しました")
 
     def _preload_model(self):
         backend = self.REALTIME_BACKEND
@@ -2191,6 +2283,11 @@ class MeetingRecorderGUI:
         self._window_choices = {label: target}
         self.combo_monitor.configure(values=self._monitor_choices + [label])
         self.combo_monitor.set(label)
+        clean_title = " ".join(title.split())
+        if clean_title:
+            self.entry_meeting.delete(0, tk.END)
+            self.entry_meeting.insert(0, clean_title)
+            self._log(f"会議名をウィンドウ名に設定: {clean_title}")
         self._update_region_label()
 
     # -------------------------------------------------------------- Control
@@ -2249,16 +2346,13 @@ class MeetingRecorderGUI:
             self.btn_toggle.config(text="■ 記録を停止して保存", bg="#ef4444")
             self.btn_manual_snap.config(state="normal")
             self.btn_marker.config(state="normal")
+            self.btn_apply_audio.config(state="normal")
             self._start_hotkey()
-            for w in (self.combo_monitor, self.combo_mode):
-                w.config(state="disabled")
-            self.listbox_audio.config(state="disabled")
-            self.btn_refresh_audio.config(state="disabled")
-            self.btn_select_meeting_audio.config(state="disabled")
+            self.combo_monitor.config(state="disabled")
             self.btn_region.config(state="disabled")
             self.btn_region_clear.config(state="disabled")
             self.entry_meeting.config(state="disabled")
-            # combo_lang stays enabled for mid-recording language switching
+            # combo_mode, combo_lang, and audio device controls stay enabled for mid-recording adjustments
             self._tick_elapsed_timer()
             self._pipeline_thread = threading.Thread(target=self._pipeline, daemon=True)
             self._pipeline_thread.start()
@@ -2271,6 +2365,7 @@ class MeetingRecorderGUI:
             self.btn_toggle.config(state="disabled")
             self.btn_manual_snap.config(state="disabled")
             self.btn_marker.config(state="disabled")
+            self.btn_apply_audio.config(state="disabled")
             self.label_status.config(text="ステータス: 保存処理中...", foreground="#f59e0b")
             threading.Thread(target=self._async_cleanup, daemon=True).start()
 
@@ -2301,6 +2396,8 @@ class MeetingRecorderGUI:
         self.btn_toggle.config(text="▶ 会議記録を開始", bg="#10b981", state="normal")
         self.btn_manual_snap.config(state="disabled")
         self.btn_marker.config(state="disabled")
+        self.btn_apply_audio.config(state="disabled")
+        self._audio_reconfig_queue = None
         self.label_status.config(text="ステータス: 停止中", foreground="#6b7280")
         for w in (self.combo_monitor, self.combo_mode):
             w.config(state="readonly")
@@ -2350,17 +2447,11 @@ class MeetingRecorderGUI:
         n_mic = sum(1 for d in selected if d["kind"] == "mic")
         n_spk = sum(1 for d in selected if d["kind"] == "speaker")
         separate = n > 1 and n_mic >= 1 and n_spk >= 1
-        if mode_full and self.REALTIME_BACKEND in FAST_REALTIME_BACKENDS:
-            if separate:
-                self.transcribe_role_queues = {
-                    role: AudioBacklogQueue(400, self.TARGET_RATE, self.TRANSCRIBE_RATE)
-                    for role in (ROLE_SELF, ROLE_OTHER)
-                }
-            else:
-                self.transcribe_queue = AudioBacklogQueue(
-                    400, self.TARGET_RATE, self.TRANSCRIBE_RATE)
-        elif mode_full:
-            self.transcribe_queue = queue.Queue(maxsize=400)
+        self._recording_separate = separate
+        self._recording_used_realtime = bool(mode_full)
+        self._transcribe_offset_samples = 0
+        if mode_full:
+            self._setup_transcribe_queues(separate)
 
         try:
             self._recording_processor = RecordingProcessor(
@@ -2381,38 +2472,22 @@ class MeetingRecorderGUI:
             return
 
         if mode_full:
-            self._transcription_start(dir_name)
+            with self._transcribe_lock:
+                self._transcription_start(dir_name)
 
         active = threading.Event(); active.set()
-        threads = []
         selected_speakers = [d for d in selected if d['kind'] == 'speaker']
-        for i, dev in enumerate(selected):
-            fallback = ''
-            if dev['kind'] == 'mic':
-                alternatives = [d for d in self._audio_devices
-                                if d['kind'] == 'mic' and d['name'] != dev['name']]
-                fallback_dev = next((d for d in alternatives if d.get('is_default')),
-                                    alternatives[0] if alternatives else None)
-                fallback = fallback_dev['name'] if fallback_dev else ''
-            elif len(selected_speakers) == 1:
-                alternatives = [d for d in self._audio_devices
-                                if d['kind'] == 'speaker' and d['name'] != dev['name']]
-                fallback_dev = next((d for d in alternatives if d.get('is_default')),
-                                    alternatives[0] if alternatives else None)
-                fallback = fallback_dev['name'] if fallback_dev else ''
-            spec = dict(kind=dev['kind'], preferred_name=dev['name'],
-                        preferred_api=dev.get('api', ''), fallback_name=fallback,
-                        allow_default_fallback=(dev['kind'] == 'mic' or
-                                                len(selected_speakers) == 1))
-            threads.append(threading.Thread(
-                target=self._capture_audio_worker,
-                args=(active, spec, self._audio_queues[i]), daemon=True))
-        for t in threads:
-            t.start()
+        slots = [self._start_audio_slot(dev, selected_speakers) for dev in selected]
+        self._audio_queues = [slot['queue'] for slot in slots]
+        reconfig_queue = queue.Queue()
+        self._audio_reconfig_queue = reconfig_queue
+        slot_state = {'slots': slots, 'retired': [], 'devices': [dict(d) for d in selected]}
 
         mixer_t = threading.Thread(
             target=self._mixer_loop_n,
-            args=(active, self._audio_queues, selected), daemon=True)
+            args=(active, self._audio_queues, list(selected)),
+            kwargs={'reconfig_queue': reconfig_queue, 'slot_state': slot_state},
+            daemon=True)
         mixer_t.start()
         writer_t = None
 
@@ -2461,20 +2536,113 @@ class MeetingRecorderGUI:
 
         # Save context for async cleanup
         self._pipeline_ctx = {
-            'active': active, 'threads': threads,
+            'active': active, 'slot_state': slot_state,
             'mixer_t': mixer_t, 'writer_t': writer_t,
             'mode_full': mode_full, 'start_epoch': start_epoch,
             'now': now, 'dir_name': dir_name,
-            'audio_src_str': self._audio_source_label_n(selected),
             'audio_gain': self.AUDIO_GAIN,
             'audio_diagnostic_seconds': self.AUDIO_DIAGNOSTIC_SECONDS,
-            'audio_devices': [(d['kind'], d['name']) for d in selected],
             'snap_count': snap_count, 'lang': lang,
             'realtime_backend': self.REALTIME_BACKEND,
             'realtime_roles': bool(self.transcribe_role_queues),
             'meeting_name': self._meeting_name,
             'role_tracks': sorted(self._role_writers),
         }
+
+    def _build_capture_spec(self, dev, selected_speakers):
+        fallback = ''
+        if dev['kind'] == 'mic':
+            alternatives = [d for d in self._audio_devices
+                            if d['kind'] == 'mic' and d['name'] != dev['name']]
+            fallback_dev = next((d for d in alternatives if d.get('is_default')),
+                                alternatives[0] if alternatives else None)
+            fallback = fallback_dev['name'] if fallback_dev else ''
+        elif len(selected_speakers) == 1:
+            alternatives = [d for d in self._audio_devices
+                            if d['kind'] == 'speaker' and d['name'] != dev['name']]
+            fallback_dev = next((d for d in alternatives if d.get('is_default')),
+                                alternatives[0] if alternatives else None)
+            fallback = fallback_dev['name'] if fallback_dev else ''
+        return dict(kind=dev['kind'], preferred_name=dev['name'],
+                    preferred_api=dev.get('api', ''), fallback_name=fallback,
+                    allow_default_fallback=(dev['kind'] == 'mic' or
+                                            len(selected_speakers) == 1))
+
+    def _start_audio_slot(self, dev, selected_speakers):
+        slot_active = threading.Event()
+        slot_active.set()
+        out_queue = queue.Queue(maxsize=200)
+        spec = self._build_capture_spec(dev, selected_speakers)
+        thread = threading.Thread(
+            target=self._capture_audio_worker,
+            args=(slot_active, spec, out_queue), daemon=True)
+        thread.start()
+        return {
+            'key': self._audio_device_slot_key(dev),
+            'dev': dict(dev),
+            'active': slot_active,
+            'queue': out_queue,
+            'thread': thread,
+        }
+
+    def _reconfigure_mixer_slots(self, new_selected, queues, sources, ended,
+                                 devices, debug_buffers, slot_state):
+        """Swap active capture slots on the live recording timeline."""
+        try:
+            new_processor = RecordingProcessor(
+                [d['kind'] for d in new_selected], self.AUDIO_GAIN, self.ECHO_DELAY_MS)
+        except Exception as e:
+            self.root.after(0, self._log, f"[録音デバイス切替失敗] {e}")
+            return None
+
+        old_slots = list(slot_state['slots'])
+        old_items = []
+        for idx, slot in enumerate(old_slots):
+            old_items.append((
+                slot, queues[idx], sources[idx], ended[idx],
+                debug_buffers[idx] if debug_buffers else None,
+            ))
+
+        new_speakers = [d for d in new_selected if d['kind'] == 'speaker']
+        next_slots, next_queues, next_sources, next_ended = [], [], [], []
+        next_debug = [] if debug_buffers else []
+
+        for dev in new_selected:
+            key = self._audio_device_slot_key(dev)
+            match_idx = next((i for i, item in enumerate(old_items)
+                              if item[0]['key'] == key and not item[3]), None)
+            if match_idx is not None:
+                slot, q, src, is_end, dbg = old_items.pop(match_idx)
+                next_slots.append(slot)
+                next_queues.append(q)
+                next_sources.append(src)
+                next_ended.append(is_end)
+                if debug_buffers:
+                    next_debug.append(dbg)
+            else:
+                slot = self._start_audio_slot(dev, new_speakers)
+                next_slots.append(slot)
+                next_queues.append(slot['queue'])
+                next_sources.append(TimelineSource())
+                next_ended.append(False)
+                if debug_buffers:
+                    next_debug.append(bytearray())
+
+        for slot, _q, src, _end, _dbg in old_items:
+            slot['active'].clear()
+            self._queue_overflow_count += src.dropped
+            slot_state['retired'].append(slot['thread'])
+
+        slot_state['slots'] = next_slots
+        slot_state['devices'] = [dict(d) for d in new_selected]
+        self._audio_queues = next_queues
+        self._recording_selected_audio = [dict(d) for d in new_selected]
+        self._recording_processor = new_processor
+        self.root.after(0, self._log, "[録音デバイス切替完了] " + " / ".join(
+            f"{'スピーカー' if d['kind'] == 'speaker' else 'マイク'}={d['name']}"
+            for d in new_selected))
+        return (next_queues, next_sources, next_ended,
+                [dict(d) for d in new_selected], next_debug, new_processor.kinds)
 
     def _async_cleanup(self):
         """Run teardown in background so UI stays responsive."""
@@ -2490,28 +2658,49 @@ class MeetingRecorderGUI:
 
         active = ctx['active']
         active.clear()
-        for t in ctx['threads']:
+        slot_state = ctx['slot_state']
+        for slot in list(slot_state['slots']):
+            slot['active'].clear()
+        for slot in list(slot_state['slots']):
+            slot['thread'].join(timeout=3)
+        for t in list(slot_state['retired']):
             t.join(timeout=3)
         if ctx['mixer_t']:
             ctx['mixer_t'].join(timeout=5)
         if ctx['writer_t']:
             ctx['writer_t'].join(timeout=3)
 
+        final_devices = slot_state['devices']
+        audio_src_str = self._audio_source_label_n(final_devices)
+        audio_devices = [(d['kind'], d['name']) for d in final_devices]
+
         self._stop_writers()
-        if ctx['mode_full']:
-            self._transcription_stop()
+        with self._transcribe_lock:
+            self._transcription_stop(write_final=True)
+            if (self._recording_used_realtime
+                    and self.REALTIME_BACKEND in FAST_REALTIME_BACKENDS
+                    and (self._fast_final_segments or self._fast_refined_segments)
+                    and not os.path.exists(os.path.join(ctx['dir_name'], "transcription_final.txt"))):
+                try:
+                    self._write_fast_final_outputs()
+                except Exception as e:
+                    self.root.after(0, self._log, f"[補正済み最終稿の出力エラー] {e}")
+        used_realtime = ctx['mode_full'] or self._recording_used_realtime
+        realtime_roles = ctx['realtime_roles'] or (
+            used_realtime and self._recording_separate
+            and ctx['realtime_backend'] in FAST_REALTIME_BACKENDS)
 
         dir_name = ctx['dir_name']
         with open(os.path.join(dir_name, "metadata.txt"), "w", encoding="utf-8") as f:
             f.write(f"MEETING_NAME={ctx['meeting_name']}\n")
             f.write(f"START_TIME_EPOCH={ctx['start_epoch']}\n")
             f.write(f"START_TIME_STR={ctx['now'].strftime('%Y-%m-%d %H:%M:%S')}\n")
-            f.write(f"AUDIO_SOURCE={ctx['audio_src_str']}\n")
+            f.write(f"AUDIO_SOURCE={audio_src_str}\n")
             f.write(f"AUDIO_GAIN={ctx['audio_gain']}\n")
             f.write(f"AUDIO_DIAGNOSTIC_SECONDS={ctx['audio_diagnostic_seconds']}\n")
             f.write("AUDIO_DEVICES_JSON=" + json.dumps(
-                ctx['audio_devices'], ensure_ascii=False) + "\n")
-            f.write(f"MODE={'full' if ctx['mode_full'] else 'light'}\n")
+                audio_devices, ensure_ascii=False) + "\n")
+            f.write(f"MODE={'full' if used_realtime else 'light'}\n")
             f.write(f"SNAPSHOT_COUNT={ctx['snap_count']}\n")
             f.write(f"MARKER_COUNT={self._marker_count}\n")
             f.write("AUDIO_FILE=audio_main.mp3\n")
@@ -2523,10 +2712,10 @@ class MeetingRecorderGUI:
                 f.write(f"ROLE_TRACKS={','.join(ctx['role_tracks'])}\n")
                 f.write(f"AUDIO_SELF_FILE={ROLE_TRACK_SELF}\n")
                 f.write(f"AUDIO_OTHER_FILE={ROLE_TRACK_OTHER}\n")
-            if ctx['mode_full']:
+            if used_realtime:
                 f.write("TRANSCRIPTION_FILE=transcription.txt\n")
                 f.write(f"REALTIME_BACKEND={ctx['realtime_backend']}\n")
-                f.write(f"REALTIME_ROLE_SEPARATION={'true' if ctx['realtime_roles'] else 'false'}\n")
+                f.write(f"REALTIME_ROLE_SEPARATION={'true' if realtime_roles else 'false'}\n")
                 if ctx['realtime_backend'] in FAST_REALTIME_BACKENDS:
                     f.write("REFINED_TRANSCRIPTION_FILE=transcription_refined.txt\n")
                     f.write("FINAL_TRANSCRIPTION_FILE=transcription_final.txt\n")
@@ -2621,14 +2810,15 @@ class MeetingRecorderGUI:
 
     def _push_transcribe(self, pcm, role_chunks=None):
         """Forward a PCM chunk to the transcription queue (no-op in light mode)."""
-        if self.transcribe_role_queues:
+        role_queues = self.transcribe_role_queues
+        if role_queues:
             # The mixer is the only producer. Reserve both roles together;
             # dropping only one side would shift the ASR sample timelines.
-            if any(q.full() for q in self.transcribe_role_queues.values()):
+            if any(q.full() for q in role_queues.values()):
                 self._queue_overflow_count += 1
                 return
             silence = None
-            for role, q in self.transcribe_role_queues.items():
+            for role, q in role_queues.items():
                 chunk = role_chunks.get(role) if role_chunks else None
                 if chunk is None:
                     if silence is None:
@@ -2639,9 +2829,10 @@ class MeetingRecorderGUI:
                 except queue.Full:
                     self._queue_overflow_count += 1
             return
-        if self.transcribe_queue is not None:
+        q_single = self.transcribe_queue
+        if q_single is not None:
             try:
-                self.transcribe_queue.put_nowait(pcm)
+                q_single.put_nowait(pcm)
             except queue.Full:
                 self._queue_overflow_count += 1
 
@@ -2653,8 +2844,11 @@ class MeetingRecorderGUI:
             "音声処理に失敗したため録音を停止しました。\n"
             "処理済みの音声は保存します。\n" + detail)
 
-    def _mixer_loop_n(self, active, queues, devices=None):
+    def _mixer_loop_n(self, active, queues, devices=None, *,
+                      reconfig_queue=None, slot_state=None):
         """Render one shared clock; never append device tails sequentially."""
+        queues = list(queues)
+        devices = list(devices) if devices is not None else None
         sources = [TimelineSource() for _ in queues]
         microphone_gate = getattr(self, '_microphone_gate', None)
         kinds = self._recording_processor.kinds
@@ -2681,6 +2875,21 @@ class MeetingRecorderGUI:
 
         try:
             while True:
+                stopping = self.stop_event.is_set() or not active.is_set()
+                if not stopping and reconfig_queue is not None and slot_state is not None:
+                    new_selected = None
+                    while True:
+                        try:
+                            new_selected = reconfig_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                    if new_selected:
+                        reconfigured = self._reconfigure_mixer_slots(
+                            new_selected, queues, sources, ended, devices,
+                            debug_buffers, slot_state)
+                        if reconfigured is not None:
+                            (queues, sources, ended, devices,
+                             debug_buffers, kinds) = reconfigured
                 for i, q in enumerate(queues):
                     for _ in range(200):
                         item = self._qget(q, timeout=0)
@@ -2706,6 +2915,9 @@ class MeetingRecorderGUI:
                 now = time.monotonic()
                 stopping = self.stop_event.is_set() or not active.is_set()
                 if stopping:
+                    if slot_state is not None:
+                        for slot in list(slot_state['slots']):
+                            slot['active'].clear()
                     if stop_deadline is None:
                         stop_deadline = now + 0.75
                     # Capture callbacks have already stopped on is_recording.
@@ -3052,8 +3264,9 @@ class MeetingRecorderGUI:
 
     # ------------------------------------------ Transcription (fast ja/en or whisper)
 
-    def _transcription_start(self, dir_name):
+    def _transcription_start(self, dir_name, *, append=False):
         try:
+            self._transcribe_stop_event.clear()
             if self._preloaded_transcriber is not None:
                 self.transcriber = self._preloaded_transcriber
                 self._preloaded_transcriber = None
@@ -3075,8 +3288,9 @@ class MeetingRecorderGUI:
             lang = LANG_OPTIONS[self.combo_lang.current()][1]
             self._rt_lang = None if lang == "auto" else lang
             self._rt_detected_lang = None
-            self._fast_final_segments = []
-            self._fast_refined_segments = []
+            if not append:
+                self._fast_final_segments = []
+                self._fast_refined_segments = []
             self._leakage_guard = PartialLeakageGuard()
             self._asr_backlog_check = None
             self._asr_load_level = 0
@@ -3089,12 +3303,13 @@ class MeetingRecorderGUI:
                 self.root.after(0, self._log,
                     "リアルタイム話者分離: 自分 / 相手を別々に認識")
 
+            file_mode = "a" if append else "w"
             self.transcription_file = open(
-                os.path.join(dir_name, "transcription.txt"), "w", encoding="utf-8")
+                os.path.join(dir_name, "transcription.txt"), file_mode, encoding="utf-8")
             if self.REALTIME_BACKEND in FAST_REALTIME_BACKENDS:
                 self.refined_transcription_file = open(
                     os.path.join(dir_name, "transcription_refined.txt"),
-                    "w", encoding="utf-8")
+                    file_mode, encoding="utf-8")
             self._transcribe_start = time.time()
             self._start_translation(dir_name)
             self.root.after(0, self._log, "文字起こしスレッド起動")
@@ -3224,6 +3439,7 @@ class MeetingRecorderGUI:
             self._translation_worker = None
 
     def _record_fast_results(self, events, speaker=""):
+        offset = getattr(self, "_transcribe_offset_samples", 0)
         for result in events:
             result.speaker = speaker
             text = result.text.strip()
@@ -3238,6 +3454,9 @@ class MeetingRecorderGUI:
                 self.root.after(0, self._show_partial_transcript,
                                 text, result.stable_text, speaker)
                 continue
+            if offset:
+                result.start_sample += offset
+                result.end_sample += offset
             if result.kind == "refine":
                 self._save_fast_refinement(result, speaker)
                 self.root.after(0, self._log_refined_transcript, text, speaker)
@@ -3247,7 +3466,8 @@ class MeetingRecorderGUI:
                                      result.start_sample / self.TRANSCRIBE_RATE,
                                      speaker, result.kind)
             if self.transcription_file:
-                elapsed = time.time() - self._transcribe_start
+                origin = getattr(self, "_record_start", self._transcribe_start)
+                elapsed = time.time() - origin
                 who = f"[{speaker}] " if speaker else ""
                 self.transcription_file.write(f"[{elapsed:.1f}s] {who}{text}\n")
                 self.transcription_file.flush()
@@ -3304,13 +3524,15 @@ class MeetingRecorderGUI:
 
         if isinstance(self.transcriber, dict):
             sessions = self.transcriber
-            queues = self.transcribe_role_queues
+            queues = dict(self.transcribe_role_queues)
         else:
             sessions = {"": self.transcriber}
             queues = {"": self.transcribe_queue}
+        stop_evt = getattr(self, "_transcribe_stop_event", None)
 
-        while (not self._audio_finished.is_set()
-               or any(q is not None and not q.empty() for q in queues.values())):
+        while not (stop_evt and stop_evt.is_set()) and (
+                not self._audio_finished.is_set()
+                or any(q is not None and not q.empty() for q in queues.values())):
             self._update_asr_load(queues, sessions)
             got = False
             # Decode the clean far-end reference first. Its text can then guard
@@ -3366,24 +3588,27 @@ class MeetingRecorderGUI:
         buf = np.zeros(0, dtype=np.float32)
         last_lang = None
 
+        src_queue = self.transcribe_queue
+        stop_evt = getattr(self, "_transcribe_stop_event", None)
+
         def _drop_backlog():
             # Backpressure: if the queue is backing up, drop the oldest
             # chunks so transcription keeps pace with real time.
-            q = self.transcribe_queue
-            if q is None:
+            if src_queue is None:
                 return
-            qsize = q.qsize()
+            qsize = src_queue.qsize()
             if qsize > 200:
                 for _ in range(qsize - 50):
                     try:
-                        q.get_nowait()
+                        src_queue.get_nowait()
                         self._queue_overflow_count += 1
                     except queue.Empty:
                         break
 
-        while (not self._audio_finished.is_set()
-               or (self.transcribe_queue is not None and not self.transcribe_queue.empty())):
-            if self.transcribe_queue is None or self.transcriber is None:
+        while not (stop_evt and stop_evt.is_set()) and (
+                not self._audio_finished.is_set()
+                or (src_queue is not None and not src_queue.empty())):
+            if src_queue is None or self.transcriber is None:
                 time.sleep(0.1)
                 continue
 
@@ -3391,7 +3616,7 @@ class MeetingRecorderGUI:
                 _drop_backlog()
 
             try:
-                pcm = self.transcribe_queue.get(timeout=1.0)
+                pcm = src_queue.get(timeout=0.2)
             except queue.Empty:
                 continue
 
@@ -3412,7 +3637,7 @@ class MeetingRecorderGUI:
                 # Each queued packet normally holds 100 ms. Give complete
                 # chunks priority when inference falls behind live capture.
                 if (self.REALTIME_CAPTION_MODE == "partial_only" and self.is_recording
-                        and len(buf) >= next_draft and self.transcribe_queue.qsize() < 10):
+                        and len(buf) >= next_draft and src_queue.qsize() < 10):
                     next_draft = len(buf) + draft_interval
                     self._transcribe_chunk(buf, last_lang, draft=True)
             except Exception as e:
@@ -3440,11 +3665,12 @@ class MeetingRecorderGUI:
                 text = seg.text.strip()
                 if not text:
                     continue
+                origin = getattr(self, "_record_start", self._transcribe_start)
                 self._publish_transcript(text, lang, max(
-                    0.0, time.time() - self._transcribe_start - len(clip) / self.TRANSCRIBE_RATE
+                    0.0, time.time() - origin - len(clip) / self.TRANSCRIBE_RATE
                     + seg.start))
                 if self.transcription_file:
-                    elapsed = time.time() - self._transcribe_start
+                    elapsed = time.time() - origin
                     self.transcription_file.write(f"[{elapsed:.1f}s] {text}\n")
                     self.transcription_file.flush()
             if self._rt_lang is None and lang != prev_lang:
@@ -3518,12 +3744,13 @@ document.querySelectorAll('.line').forEach(x=>x.addEventListener('click',()=>{{a
         self.root.after(0, self._log,
             "補正済み最終稿 -> transcription_final.txt / transcription_final.html")
 
-    def _transcription_stop(self):
+    def _transcription_stop(self, *, write_final=True):
         # Let the worker flush its VAD/tail before dropping the recognizer.
         if self._transcribe_thread is not None:
             self._transcribe_thread.join()
             self._transcribe_thread = None
         self._stop_translation()
+        offset = getattr(self, "_transcribe_offset_samples", 0)
         if self.refined_transcription_file is not None and self.transcriber is not None:
             sessions = (self.transcriber if isinstance(self.transcriber, dict)
                         else {"": self.transcriber})
@@ -3534,20 +3761,25 @@ document.querySelectorAll('.line').forEach(x=>x.addEventListener('click',()=>{{a
             for speaker, session in sessions.items():
                 try:
                     for event in session.drain_deferred_refinements():
+                        if offset:
+                            event.start_sample += offset
+                            event.end_sample += offset
                         self._save_fast_refinement(event, speaker)
                 except Exception as e:
                     self.root.after(0, self._log, f"[録音後の字幕補正エラー] {e}")
                 finally:
                     session.close_deferred_refinements()
-            try:
-                self._write_fast_final_outputs()
-            except Exception as e:
-                self.root.after(0, self._log, f"[補正済み最終稿の出力エラー] {e}")
+            if write_final:
+                try:
+                    self._write_fast_final_outputs()
+                except Exception as e:
+                    self.root.after(0, self._log, f"[補正済み最終稿の出力エラー] {e}")
         self.transcriber = None
         if self.transcription_file:
             self.transcription_file.close()
             self.transcription_file = None
-            self.root.after(0, self._log, "文字起こし完了 -> transcription.txt")
+            if write_final:
+                self.root.after(0, self._log, "文字起こし完了 -> transcription.txt")
         if self.refined_transcription_file:
             self.refined_transcription_file.close()
             self.refined_transcription_file = None
