@@ -21,3 +21,37 @@ def sanitize_name(name):
     cleaned = re.sub(r'[\\/:*?"<>|]', "_", name)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned.rstrip(". ")
+
+
+def report_filename(meeting_name, ext):
+    """Build meeting_report_<name>.<ext> (or meeting_report.<ext> if unnamed)."""
+    safe = sanitize_name(meeting_name or "")[:80].rstrip(". ")
+    if safe:
+        return f"meeting_report_{safe}.{ext}"
+    return f"meeting_report.{ext}"
+
+
+def find_report_file(folder, ext, meeting_name=""):
+    """Locate a meeting report file, supporting both named and legacy filenames."""
+    if not folder or not os.path.isdir(folder):
+        return None
+    if meeting_name:
+        expected = os.path.join(folder, report_filename(meeting_name, ext))
+        if os.path.isfile(expected):
+            return expected
+    prefix = "meeting_report_"
+    suffix = f".{ext}"
+    named = []
+    try:
+        for fname in os.listdir(folder):
+            if fname.startswith(prefix) and fname.endswith(suffix):
+                full = os.path.join(folder, fname)
+                if os.path.isfile(full):
+                    named.append(full)
+    except OSError:
+        pass
+    if named:
+        named.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        return named[0]
+    legacy = os.path.join(folder, f"meeting_report.{ext}")
+    return legacy if os.path.isfile(legacy) else None

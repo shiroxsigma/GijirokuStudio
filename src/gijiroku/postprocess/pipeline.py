@@ -3,13 +3,55 @@ import os
 import traceback
 from .common import _Reporter, PostProcessCancelled
 from .data import collect_meeting_data
+from ..paths import report_filename
 from ..settings import load_app_settings
 from .transcribe import transcribe_meeting
 from .ocr import ocr_images
 from .summary import summarize_meeting
 from .render import render_markdown, render_html, render_docx
 
-def post_process_folder(folder, progress=None, cancel=None, backend=None):
+
+def export_meeting_reports(data, folder, *, report=None, fixed_report_name=False,
+                           include_docx=True):
+    """Render Markdown / HTML / (optionally) DOCX reports into folder."""
+    meeting_name = "" if fixed_report_name else data.get("meeting_name", "")
+    md_path = os.path.join(folder, report_filename(meeting_name, "md"))
+    render_markdown(data, md_path)
+
+    html_path = None
+    cfg = load_app_settings()
+    if cfg.get("export_html", True):
+        try:
+            candidate = os.path.join(folder, report_filename(meeting_name, "html"))
+            _, size_mb = render_html(
+                data, candidate,
+                embed_audio=bool(cfg.get("html_embed_audio", False)),
+                embed_images=bool(cfg.get("html_embed_images", True)))
+            html_path = candidate
+            if report is not None:
+                report(0.98, f"HTML を出力しました: {os.path.basename(html_path)} ({size_mb:.1f}MB)")
+        except Exception as e:
+            if report is not None:
+                report(None, f"[HTML出力エラー] {e}")
+            traceback.print_exc()
+
+    docx_path = None
+    if include_docx and cfg.get("export_docx", False):
+        try:
+            candidate = os.path.join(folder, report_filename(meeting_name, "docx"))
+            render_docx(data, candidate)
+            docx_path = candidate
+            if report is not None:
+                report(0.99, f"DOCX を出力しました: {os.path.basename(docx_path)}")
+        except Exception as e:
+            if report is not None:
+                report(None, f"[DOCX出力エラー] {e}")
+
+    return {"md": md_path, "html": html_path, "docx": docx_path}
+
+
+def post_process_folder(folder, progress=None, cancel=None, backend=None,
+                        *, fixed_report_name=False):
     """Transcribe a meeting folder and generate the report files.
 
     progress: optional callable(fraction | None, message) for UI feedback.
@@ -39,27 +81,9 @@ def post_process_folder(folder, progress=None, cancel=None, backend=None):
     summarize_meeting(data, report)
     report(0.95, "議事録を出力中")
 
-    md_path = os.path.join(folder, "meeting_report.md")
-    render_markdown(data, md_path)
-
-    cfg = load_app_settings()
-    if cfg.get("export_html", True):
-        try:
-            html_path = os.path.join(folder, "meeting_report.html")
-            _, size_mb = render_html(
-                data, html_path,
-                embed_audio=bool(cfg.get("html_embed_audio", False)),
-                embed_images=bool(cfg.get("html_embed_images", True)))
-            report(0.98, f"HTML を出力しました ({size_mb:.1f}MB)")
-        except Exception as e:
-            report(None, f"[HTML出力エラー] {e}")
-            traceback.print_exc()
-    if cfg.get("export_docx", False):
-        try:
-            render_docx(data, os.path.join(folder, "meeting_report.docx"))
-            report(0.99, "DOCX を出力しました")
-        except Exception as e:
-            report(None, f"[DOCX出力エラー] {e}")
+    outputs = export_meeting_reports(
+        data, folder, report=report, fixed_report_name=fixed_report_name)
+    md_path = outputs["md"]
 
     report(1.0, f"議事録を出力しました: {os.path.basename(md_path)}")
     print(f"  - 発言 {len(data['lines'])}行 / 画像 {len(data['images'])}枚")

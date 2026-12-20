@@ -25,7 +25,7 @@ import pyaudiowpatch as pyaudio
 
 from .paths import (BASE_DIR, SRC_DIR, FFMPEG_PATH, SETTINGS_PATH, MODELS_DIR,
                     ROLE_SELF, ROLE_OTHER, ROLE_TRACK_SELF, ROLE_TRACK_OTHER,
-                    sanitize_name)
+                    sanitize_name, find_report_file)
 from .audio.clock import CaptureClock, CapturePacket
 from .audio.microphone import MicrophoneGate
 from .audio.pipeline import (TimelineSource, RecordingProcessor,
@@ -39,11 +39,11 @@ from .server_client import (ServerClientError, normalize_server_url, submit_reco
 from .window_preview import WindowPreview, pick_window
 from .translation import (TRANSLATION_MODELS, DEFAULT_TRANSLATION_MODEL,
                           create_translation_model, EnglishTranslationWorker, TranslationRequest)
-from .postprocess.data import _read_jsonl, _read_metadata
+from .postprocess.data import _read_jsonl, _read_metadata, collect_meeting_data
 from .postprocess.transcribe import detect_ja_en
 from .postprocess.render import fmt_timestamp
 from .postprocess.video import import_video_file
-from .postprocess.pipeline import post_process_folder
+from .postprocess.pipeline import post_process_folder, export_meeting_reports
 from .postprocess.common import PostProcessCancelled
 
 # Extra entry in the display picker: capture a dragged rectangle instead of a
@@ -318,6 +318,7 @@ class MeetingRecorderGUI:
         self._transcribe_offset_samples = 0
         self._recording_used_realtime = False
         self._recording_separate = False
+        self._whisper_realtime_segments = []
         self._audio_reconfig_queue = None
         self._audio_finished = threading.Event()
         self._leakage_guard = PartialLeakageGuard()
@@ -1671,15 +1672,17 @@ class MeetingRecorderGUI:
                 meta = _read_metadata(path)
                 images = sum(1 for f in os.listdir(path)
                              if f.lower().endswith((".jpg", ".jpeg", ".png")))
+                meeting_name = meta.get("MEETING_NAME") or ""
                 rows.append({
                     "path": path,
-                    "name": meta.get("MEETING_NAME") or name,
+                    "name": meeting_name or name,
+                    "meeting_name": meeting_name,
                     "start": meta.get("START_TIME_STR", ""),
                     "images": images,
                     "markers": len(_read_jsonl(os.path.join(path, "markers.jsonl"))),
                     "roles": bool(meta.get("ROLE_TRACKS")),
-                    "report": os.path.exists(os.path.join(path, "meeting_report.md")),
-                    "html": os.path.exists(os.path.join(path, "meeting_report.html")),
+                    "report": bool(find_report_file(path, "md", meeting_name)),
+                    "html": bool(find_report_file(path, "html", meeting_name)),
                     "final_html": os.path.exists(os.path.join(path, "transcription_final.html")),
                 })
         rows.sort(key=lambda r: (r["start"] or "", r["path"]), reverse=True)
@@ -1734,10 +1737,15 @@ class MeetingRecorderGUI:
                 return True
             if not full_text:
                 return False
-            for fname in ("meeting_report.md", "transcription_final.txt", "transcription.txt"):
+            candidates = []
+            md_report = find_report_file(row["path"], "md", row.get("meeting_name", ""))
+            if md_report:
+                candidates.append(md_report)
+            for fname in ("transcription_final.txt", "transcription.txt"):
                 path = os.path.join(row["path"], fname)
-                if not os.path.exists(path):
-                    continue
+                if os.path.exists(path):
+                    candidates.append(path)
+            for path in candidates:
                 try:
                     with open(path, "r", encoding="utf-8") as f:
                         if low in f.read().lower():
@@ -1786,12 +1794,12 @@ class MeetingRecorderGUI:
             row = _selected()
             if not row:
                 return
-            path = os.path.join(row["path"], f"meeting_report.{kind}")
-            if os.path.exists(path):
+            path = find_report_file(row["path"], kind, row.get("meeting_name", ""))
+            if path:
                 os.startfile(path)
             else:
                 messagebox.showinfo("未生成",
-                    f"meeting_report.{kind} がありません。先に後処理を実行してください。")
+                    f"議事録ファイル（.{kind}）がありません。先に後処理を実行してください。")
 
         def _open_final_html():
             row = _selected()
@@ -2722,6 +2730,10 @@ class MeetingRecorderGUI:
                     f.write("FINAL_TRANSCRIPTION_HTML=transcription_final.html\n")
 
         elapsed = time.time() - ctx['start_epoch']
+        report_outputs = None
+        if used_realtime:
+            report_outputs = self._export_realtime_report(
+                dir_name, ctx['realtime_backend'], elapsed)
         m, s = divmod(int(elapsed), 60)
         audio_sec = self._pcm_written / (self.TARGET_RATE * 4)   # stereo int16
         msg = (f"記録完了 ({m:02d}:{s:02d})。画像: {ctx['snap_count']}枚 "
@@ -2741,9 +2753,14 @@ class MeetingRecorderGUI:
                 "動作ログの「[スキップ]」「[キャプチャエラー]」を確認してください。\n\n"
                 f"フォルダー:\n{dir_name}")
         elif not self._close_after_save:
+            report_html = report_outputs.get("html") if report_outputs else None
             final_html = os.path.join(dir_name, "transcription_final.html")
-            html_note = ("\n\n補正済みHTML: transcription_final.html"
-                         if os.path.exists(final_html) else "")
+            if report_html and os.path.exists(report_html):
+                html_note = f"\n\n議事録HTML: {os.path.basename(report_html)}"
+            elif os.path.exists(final_html):
+                html_note = "\n\n補正済みHTML: transcription_final.html"
+            else:
+                html_note = ""
             self.root.after(0, messagebox.showinfo, "完了",
                 f"すべての記録が正常に保存されました。\n\n"
                 f"音声: 約{audio_sec:.0f}秒{html_note}\n\nフォルダー:\n{dir_name}")
@@ -3291,6 +3308,7 @@ class MeetingRecorderGUI:
             if not append:
                 self._fast_final_segments = []
                 self._fast_refined_segments = []
+                self._whisper_realtime_segments = []
             self._leakage_guard = PartialLeakageGuard()
             self._asr_backlog_check = None
             self._asr_load_level = 0
@@ -3666,9 +3684,17 @@ class MeetingRecorderGUI:
                 if not text:
                     continue
                 origin = getattr(self, "_record_start", self._transcribe_start)
-                self._publish_transcript(text, lang, max(
+                start_sec = max(
                     0.0, time.time() - origin - len(clip) / self.TRANSCRIBE_RATE
-                    + seg.start))
+                    + seg.start)
+                if hasattr(self, "_whisper_realtime_segments"):
+                    self._whisper_realtime_segments.append({
+                        "start": start_sec,
+                        "text": text,
+                        "lang": lang,
+                        "speaker": None,
+                    })
+                self._publish_transcript(text, lang, start_sec)
                 if self.transcription_file:
                     elapsed = time.time() - origin
                     self.transcription_file.write(f"[{elapsed:.1f}s] {text}\n")
@@ -3681,10 +3707,7 @@ class MeetingRecorderGUI:
             self.root.after(0, self._log, f"[文字起こし処理エラー] {e}")
             return prev_lang
 
-    def _write_fast_final_outputs(self):
-        """Merge fast finals with range-based refinements and export TXT/HTML."""
-        if not self._recording_dir:
-            return
+    def _merge_fast_rows(self):
         refinements = sorted(self._fast_refined_segments,
                              key=lambda e: (e.start_sample, e.end_sample))
         rows = []
@@ -3698,7 +3721,56 @@ class MeetingRecorderGUI:
                 rows.append(event)
         rows.extend(refinements)
         rows.sort(key=lambda e: e.start_sample)
-        rows = remove_cross_role_duplicates(rows, ROLE_SELF, ROLE_OTHER)
+        return remove_cross_role_duplicates(rows, ROLE_SELF, ROLE_OTHER)
+
+    def _collect_realtime_report_lines(self, realtime_backend):
+        if realtime_backend in FAST_REALTIME_BACKENDS:
+            rows = self._merge_fast_rows()
+            return [{
+                "start": event.start_sample / self.TRANSCRIBE_RATE,
+                "text": event.text.strip(),
+                "lang": event.language or "",
+                "speaker": event.speaker or None,
+            } for event in rows if event.text.strip()]
+        return [dict(item) for item in getattr(self, "_whisper_realtime_segments", [])
+                if item.get("text", "").strip()]
+
+    def _realtime_engine_label(self, realtime_backend):
+        if realtime_backend == "haas_ja":
+            return "リアルタイム Haas-ja v1.5 (日本語) / Parakeet (英語)"
+        if realtime_backend == "fast_ja_en":
+            if getattr(self, "HAAS_REFINE", False):
+                return "リアルタイム ReazonSpeech + Haas清書 / Parakeet"
+            return "リアルタイム ReazonSpeech / Parakeet"
+        model_name = getattr(self, "REALTIME_WHISPER_MODEL", "whisper")
+        return f"リアルタイム faster-whisper ({model_name})"
+
+    def _export_realtime_report(self, dir_name, realtime_backend, duration_sec):
+        """Export full meeting report (Markdown/HTML) from live transcript lines."""
+        lines = self._collect_realtime_report_lines(realtime_backend)
+        if not lines:
+            return None
+        try:
+            data = collect_meeting_data(dir_name)
+            data["lines"] = lines
+            data["duration"] = max(0.0, float(duration_sec))
+            data["detected_langs"] = sorted({line["lang"] for line in lines if line.get("lang")})
+            data["engine"] = self._realtime_engine_label(realtime_backend)
+            outputs = export_meeting_reports(data, dir_name, include_docx=False)
+            created = [os.path.basename(p) for p in (outputs["md"], outputs["html"]) if p]
+            if created:
+                self.root.after(0, self._log,
+                    "リアルタイム文字起こしから議事録を出力 -> " + " / ".join(created))
+            return outputs
+        except Exception as e:
+            self.root.after(0, self._log, f"[リアルタイム議事録の出力エラー] {e}")
+            return None
+
+    def _write_fast_final_outputs(self):
+        """Merge fast finals with range-based refinements and export TXT/HTML."""
+        if not self._recording_dir:
+            return
+        rows = self._merge_fast_rows()
         if not rows:
             return
 

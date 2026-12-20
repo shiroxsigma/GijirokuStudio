@@ -483,7 +483,7 @@ def _process_folder(folder, backend=None):
     config.update(summary_provider="none", export_html=True, export_docx=False,
                   html_embed_audio=False, html_embed_images=False)
     with override_app_settings(config):
-        post_process_folder(folder, backend=backend)
+        post_process_folder(folder, backend=backend, fixed_report_name=True)
 
 
 if __name__ == "__main__":

@@ -416,15 +416,14 @@ CUDA 12 対応の NVIDIA ドライバーが必要です。初期セットアッ�
 ├── transcription_refined.txt # 二段パス補正稿（高速日英ASR時のみ）
 ├── transcription_final.txt # 速報を補正結果で置換した最終稿（高速日英ASR時のみ）
 ├── transcription_final.html # 音声時刻へ移動できる補正済みHTML
-├── meeting_report.md       # 議事録（Markdown）
-├── meeting_report.html     # 議事録（単一HTML・共有用）
-└── meeting_report.docx     # 議事録（Word）※export_docx=true 時
+├── meeting_report_<会議名>.md   # 議事録（Markdown。会議名未入力時は meeting_report.md）
+├── meeting_report_<会議名>.html # 議事録（単一HTML・共有用。会議名未入力時は meeting_report.html）
+└── meeting_report_<会議名>.docx # 議事録（Word）※export_docx=true 時
 ```
 
-`transcription_final.*` は録音直後に高速ASRで作る確認用成果物です。「議事録を生成
-（後処理）」は録音音声を選択した方式で再認識し、`meeting_report.*` を生成します。
-Whisper を選ぶと `large-v3-turbo`（設定値）で精度を優先し、高速ASRを選ぶと
-ReazonSpeech／Parakeet で日本語・英語を処理します。
+リアルタイム文字起こし（ReazonSpeech / Haas / Whisper）で発言が1行以上記録された場合、
+録音停止時に再文字起こしなしでそのまま `meeting_report_<会議名>.md` / `.html`（スライド画像・⭐マーカー・検索付き）を自動生成します。
+さらに再文字起こしやスライドOCR・AI要約を行いたい場合は「議事録を生成（後処理）」を実行します。
 
 ### 単一HTMLについて
 
