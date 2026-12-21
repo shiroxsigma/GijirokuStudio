@@ -153,6 +153,65 @@ class RealtimeReportExportTests(unittest.TestCase):
             self.assertTrue(rows[0]["report"])
             self.assertTrue(rows[0]["html"])
 
+    def test_html_viewer_includes_translations_controls_and_speaker_filters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = _prepare_meeting_dir(Path(tmp) / "20261220_100000_Bilingual", meeting_name="Global Sync")
+            (folder / "translation_en_ja.jsonl").write_text(
+                json.dumps({
+                    "seconds": 6.0,
+                    "speaker": ROLE_OTHER,
+                    "language": "en",
+                    "target_language": "ja",
+                    "source": "Let us ship next week.",
+                    "translation": "来週リリースしましょう。",
+                }, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            gui = self._make_gui()
+            gui._fast_refined_segments = [
+                FastASREvent("refine", "Let us ship next week.", "en", 96000, 128000, speaker=ROLE_OTHER),
+                FastASREvent("refine", "承知しました。", "ja", 144000, 176000, speaker=ROLE_SELF),
+            ]
+            with override_app_settings({"export_html": True, "html_embed_images": False, "html_embed_audio": False}):
+                outputs = gui._export_realtime_report(str(folder), "fast_ja_en", 30.0)
+
+            html_text = Path(outputs["html"]).read_text(encoding="utf-8")
+            md_text = Path(outputs["md"]).read_text(encoding="utf-8")
+            self.assertIn("訳: 来週リリースしましょう。", html_text)
+            self.assertIn("> 訳: 来週リリースしましょう。", md_text)
+            self.assertIn('id="rate"', html_text)
+            self.assertIn('data-skip="-5"', html_text)
+            self.assertIn('id="follow"', html_text)
+            self.assertIn('data-speaker="自分"', html_text)
+            self.assertIn('id="btn-markers-only"', html_text)
+            self.assertIn("目次（マーカー・スライドへ移動）", html_text)
+
+    def test_reuse_transcript_postprocess_runs_without_audio_decode(self):
+        from gijiroku.postprocess.pipeline import post_process_folder
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = _prepare_meeting_dir(Path(tmp) / "20261220_100000_Reuse", meeting_name="再利用会議")
+            (folder / "transcription_final.txt").write_text(
+                "[00:02] [自分] [ja] まずは進捗を確認します。\n"
+                "[00:07] [相手] [en] Everything is on track.\n",
+                encoding="utf-8",
+            )
+            with override_app_settings({
+                "ocr_enabled": False,
+                "summary_provider": "none",
+                "export_html": True,
+                "export_docx": False,
+                "html_embed_images": False,
+                "html_embed_audio": False,
+            }):
+                md_path = post_process_folder(str(folder), backend="reuse_transcript")
+
+            self.assertEqual(os.path.basename(md_path), "meeting_report_再利用会議.md")
+            md_text = Path(md_path).read_text(encoding="utf-8")
+            self.assertIn("まずは進捗を確認します。", md_text)
+            self.assertIn("Everything is on track.", md_text)
+            self.assertIn("既存文字起こし再利用 (transcription_final.txt)", md_text)
+            self.assertTrue((folder / "meeting_report_再利用会議.html").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

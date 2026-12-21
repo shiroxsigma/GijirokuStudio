@@ -1,15 +1,95 @@
 """Recorded audio transcription."""
 import os
+import re
 import subprocess
 import numpy as np
-from ..paths import FFMPEG_PATH, MODELS_DIR, ROLE_SELF, ROLE_OTHER
+from ..paths import FFMPEG_PATH, MODELS_DIR, ROLE_SELF, ROLE_OTHER, find_report_file
 from ..asr.realtime import remove_cross_role_line_duplicates
 from ..asr.whisper import load_whisper_model
 from ..settings import load_app_settings, load_glossary
 
 # Backends built on FastJapaneseEnglishASR (Japanese/English only).
 FAST_BACKENDS = ("fast_ja_en", "haas_ja")
-POSTPROCESS_BACKENDS = ("whisper",) + FAST_BACKENDS
+POSTPROCESS_BACKENDS = ("whisper",) + FAST_BACKENDS + ("reuse_transcript",)
+
+_FINAL_LINE_RE = re.compile(
+    r"^\[(?:(?P<h>\d+):)?(?P<m>\d+):(?P<s>\d+)\]"
+    r"(?:\s+\[(?P<speaker>[^\]]+)\])?"
+    r"(?:\s+\[(?P<lang>[a-z]{2,3})\])?"
+    r"\s+(?P<text>.+)$"
+)
+_RAW_LINE_RE = re.compile(
+    r"^\[(?P<sec>\d+(?:\.\d+)?)s\]\s*(?:\[(?P<speaker>[^\]]+)\]\s*)?(?P<text>.+)$"
+)
+_MD_LINE_RE = re.compile(
+    r"^\*\*\[(?:(?P<h>\d+):)?(?P<m>\d+):(?P<s>\d+)\](?:\s+(?P<speaker>[^:*]+):)?\*\*\s+(?P<text>.+)$"
+)
+
+
+def _parse_hms(match):
+    h = int(match.group("h") or 0)
+    m = int(match.group("m"))
+    s = int(match.group("s"))
+    return float(h * 3600 + m * 60 + s)
+
+
+def load_existing_transcript(folder, meeting_name=""):
+    """Load saved transcript lines without re-running ASR."""
+    candidates = [
+        ("final", os.path.join(folder, "transcription_final.txt")),
+        ("md", find_report_file(folder, "md", meeting_name)),
+        ("raw", os.path.join(folder, "transcription.txt")),
+    ]
+    for kind, path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        lines = []
+        detected = set()
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                s = raw.strip()
+                if not s:
+                    continue
+                if kind == "final":
+                    m = _FINAL_LINE_RE.match(s)
+                    if not m:
+                        continue
+                    speaker = m.group("speaker")
+                    lang = m.group("lang")
+                    # When there is only one bracket before text (e.g. [ja]),
+                    # disambiguate language code from speaker label.
+                    if speaker and not lang and re.fullmatch(r"[a-z]{2,3}", speaker):
+                        lang, speaker = speaker, None
+                    if lang:
+                        detected.add(lang)
+                    lines.append({
+                        "start": _parse_hms(m),
+                        "text": m.group("text").strip(),
+                        "speaker": speaker or None,
+                        "lang": lang or "",
+                    })
+                elif kind == "md":
+                    m = _MD_LINE_RE.match(s)
+                    if not m:
+                        continue
+                    lines.append({
+                        "start": _parse_hms(m),
+                        "text": m.group("text").strip(),
+                        "speaker": (m.group("speaker") or "").strip() or None,
+                    })
+                else:
+                    m = _RAW_LINE_RE.match(s)
+                    if not m:
+                        continue
+                    lines.append({
+                        "start": float(m.group("sec")),
+                        "text": m.group("text").strip(),
+                        "speaker": m.group("speaker") or None,
+                    })
+        if lines:
+            return lines, detected, os.path.basename(path)
+    raise RuntimeError(
+        "再利用できる文字起こしファイル（transcription_final.txt / 既存議事録Markdown / transcription.txt）が見つかりません。")
 
 def build_whisper_prompt(terms):
     """Build a Whisper initial_prompt (vocabulary bias) from canonical forms.
@@ -261,6 +341,20 @@ def transcribe_meeting(data, report, span=(0.10, 0.80), backend="whisper"):
     terms = load_glossary()
     prompt = build_whisper_prompt(terms)
     print(f"Glossary terms: {len(terms)}")
+
+    if backend == "reuse_transcript":
+        lines, detected, src_name = load_existing_transcript(
+            data["folder"], data.get("meeting_name", ""))
+        corrected = apply_glossary(lines, terms)
+        if corrected:
+            print(f"用語辞書による補正: {corrected}行")
+        data["lines"] = lines
+        data["detected_langs"] = sorted(detected)
+        data["engine"] = f"既存文字起こし再利用 ({src_name})"
+        if not data.get("duration") and lines:
+            data["duration"] = max(float(line["start"]) for line in lines)
+        report(span[1], f"既存の文字起こしを再利用: {len(lines)}行 ({src_name})")
+        return lines
 
     if data["role_tracks"]:
         tracks = [(path, role) for role, path in sorted(data["role_tracks"].items())]

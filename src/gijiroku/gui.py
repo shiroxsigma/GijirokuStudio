@@ -64,7 +64,9 @@ REALTIME_BACKENDS = [
 ]
 
 FAST_REALTIME_BACKENDS = ("fast_ja_en", "haas_ja")
-POSTPROCESS_BACKENDS = REALTIME_BACKENDS
+POSTPROCESS_BACKENDS = REALTIME_BACKENDS + [
+    ("既存の文字起こしを再利用（OCR・要約のみ）", "reuse_transcript"),
+]
 
 CAPTION_MODES = (
     ("途中＋確定", "both"),

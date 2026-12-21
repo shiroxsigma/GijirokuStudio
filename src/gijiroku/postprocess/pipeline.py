@@ -2,7 +2,7 @@
 import os
 import traceback
 from .common import _Reporter, PostProcessCancelled
-from .data import collect_meeting_data
+from .data import collect_meeting_data, attach_translations
 from ..paths import report_filename
 from ..settings import load_app_settings
 from .transcribe import transcribe_meeting
@@ -14,6 +14,7 @@ from .render import render_markdown, render_html, render_docx
 def export_meeting_reports(data, folder, *, report=None, fixed_report_name=False,
                            include_docx=True):
     """Render Markdown / HTML / (optionally) DOCX reports into folder."""
+    attach_translations(data)
     meeting_name = "" if fixed_report_name else data.get("meeting_name", "")
     md_path = os.path.join(folder, report_filename(meeting_name, "md"))
     render_markdown(data, md_path)

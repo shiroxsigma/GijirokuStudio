@@ -126,8 +126,62 @@ def collect_meeting_data(folder):
         "images": img_entries,
         "markers": sorted(_read_jsonl(os.path.join(folder, "markers.jsonl")),
                           key=lambda m: m.get("elapsed", 0.0)),
+        "translations": _read_jsonl(os.path.join(folder, "translation_en_ja.jsonl")),
         "duration": 0.0,
         "detected_langs": [],
         "lines": [],
         "summary": None,
     }
+
+
+def _looks_english(text):
+    ascii_letters = sum(1 for c in text if ("A" <= c <= "Z") or ("a" <= c <= "z"))
+    return ascii_letters >= 3 and not any("\u3040" <= c <= "\u30ff" for c in text)
+
+
+def attach_translations(data):
+    """Attach saved English->Japanese translations to matching transcript lines."""
+    entries = [e for e in data.get("translations") or []
+               if isinstance(e, dict) and str(e.get("translation") or "").strip()]
+    lines = data.get("lines") or []
+    if not entries or not lines:
+        return 0
+
+    used = set()
+    matched = 0
+    for line in lines:
+        if line.get("translation"):
+            continue
+        text = str(line.get("text") or "").strip()
+        if not text:
+            continue
+        start = float(line.get("start") or 0.0)
+        speaker = line.get("speaker") or ""
+
+        best_idx = None
+        best_score = None
+        for idx, entry in enumerate(entries):
+            if idx in used:
+                continue
+            src = str(entry.get("source") or "").strip()
+            e_sec = float(entry.get("seconds") or 0.0)
+            e_spk = entry.get("speaker") or ""
+            dt = abs(e_sec - start)
+            spk_mismatch = bool(speaker and e_spk and speaker != e_spk)
+            if spk_mismatch:
+                continue
+            if src and src == text and dt <= 15.0:
+                score = (0, dt)
+            elif dt <= 3.0 and (line.get("lang") == "en" or _looks_english(text)):
+                score = (1, dt)
+            else:
+                continue
+            if best_score is None or score < best_score:
+                best_score = score
+                best_idx = idx
+
+        if best_idx is not None:
+            used.add(best_idx)
+            line["translation"] = str(entries[best_idx]["translation"]).strip()
+            matched += 1
+    return matched
