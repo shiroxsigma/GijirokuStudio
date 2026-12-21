@@ -33,6 +33,7 @@ from .audio.pipeline import (TimelineSource, RecordingProcessor,
                         RATE as AUDIO_RATE, FRAMES as AUDIO_FRAMES)
 from .asr.backlog import AudioBacklogQueue
 from .asr.realtime import PartialLeakageGuard, remove_cross_role_duplicates
+from .asr.speech_cpp import HAAS_DEVICES, format_haas_keywords
 from .asr.whisper import load_whisper_model
 from .settings import load_glossary
 from .network import (
@@ -369,6 +370,7 @@ class MeetingRecorderGUI:
         self.FAST_ASR_THREADS = 4
         self.HAAS_REFINE = False
         self.HAAS_MODE = "intended"
+        self.HAAS_DEVICE = "auto"
         self.RECORD_MICROPHONE = True
         self.TRANSLATION_ENABLED = False
         self.TRANSLATION_MODEL = DEFAULT_TRANSLATION_MODEL
@@ -433,6 +435,9 @@ class MeetingRecorderGUI:
                 haas_mode = str(s.get("haas_mode", self.HAAS_MODE))
                 if haas_mode in ("intended", "verbatim"):
                     self.HAAS_MODE = haas_mode
+                haas_device = str(s.get("haas_device", self.HAAS_DEVICE)).strip()
+                if haas_device:
+                    self.HAAS_DEVICE = haas_device
                 self.TRANSLATION_MODEL = str(s.get(
                     "translation_model", self.TRANSLATION_MODEL))
                 self.TRANSLATION_THREADS = max(1, int(s.get(
@@ -486,6 +491,7 @@ class MeetingRecorderGUI:
                 "fast_asr_threads": self.FAST_ASR_THREADS,
                 "haas_refine": self.HAAS_REFINE,
                 "haas_mode": self.HAAS_MODE,
+                "haas_device": self.HAAS_DEVICE,
                 "translation_model": self.TRANSLATION_MODEL,
                 "translation_threads": self.TRANSLATION_THREADS,
                 "echo_delay_ms": self.ECHO_DELAY_MS,
@@ -1129,11 +1135,12 @@ class MeetingRecorderGUI:
         device, compute = self.WHISPER_DEVICE, self.WHISPER_COMPUTE
         haas = self.HAAS_REFINE
         haas_mode = self.HAAS_MODE
+        haas_device = self.HAAS_DEVICE
 
         def _ready(model, message):
-            if (backend, device, compute, haas, haas_mode) == (
+            if (backend, device, compute, haas, haas_mode, haas_device) == (
                     self.REALTIME_BACKEND, self.WHISPER_DEVICE, self.WHISPER_COMPUTE,
-                    self.HAAS_REFINE, self.HAAS_MODE):
+                    self.HAAS_REFINE, self.HAAS_MODE, self.HAAS_DEVICE):
                 self._preloaded_transcriber = model
                 self._log(message)
 
@@ -1160,11 +1167,14 @@ class MeetingRecorderGUI:
         model_dir = MODELS_DIR
         hotwords, replacements = self._prepare_fast_glossary(model_dir)
         haas_mode = getattr(self, "HAAS_MODE", "intended")
+        haas_device = getattr(self, "HAAS_DEVICE", "auto")
+        haas_keywords = format_haas_keywords(load_glossary())
         if backend == "haas_ja":
-            from .asr.haas import haas_installed, haas_model_dir
-            if not haas_installed(MODELS_DIR):
+            from .asr.haas import any_haas_installed, haas_model_dir
+            if not any_haas_installed(MODELS_DIR):
                 raise RuntimeError(
-                    "Haas日本語モデルが未導入です。python src/setup_haas_asr.py を実行してください")
+                    "Haas日本語モデルが未導入です。"
+                    "python src/setup_speech_cpp.py（または setup_haas_asr.py）を実行してください")
             # Balanced VAD silence/speech bounds keep sentence context without
             # stalling live finalized captions for 30+ seconds on fast speech.
             return FastJapaneseEnglishASR(
@@ -1172,21 +1182,23 @@ class MeetingRecorderGUI:
                 min_silence=0.5, max_speech=15.0,
                 hotwords_file=hotwords, replacements=replacements,
                 haas_dir=haas_model_dir(MODELS_DIR), haas_live=True,
-                haas_mode=haas_mode)
+                haas_mode=haas_mode, haas_device=haas_device,
+                haas_keywords=haas_keywords)
         return FastJapaneseEnglishASR(
             model_dir, threads=self.FAST_ASR_THREADS,
             hotwords_file=hotwords, replacements=replacements,
-            haas_dir=self._haas_refine_dir(), haas_mode=haas_mode)
+            haas_dir=self._haas_refine_dir(), haas_mode=haas_mode,
+            haas_device=haas_device, haas_keywords=haas_keywords)
 
     def _haas_refine_dir(self):
         """Haas model folder for the Japanese refine pass, or "" to use ReazonSpeech."""
         if not self.HAAS_REFINE:
             return ""
-        from .asr.haas import haas_installed, haas_model_dir
-        if not haas_installed(MODELS_DIR):
+        from .asr.haas import any_haas_installed, haas_model_dir
+        if not any_haas_installed(MODELS_DIR):
             self.root.after(0, self._log,
                 "[Haas] モデル未導入のため清書はReazonSpeechで行います"
-                "（python src/setup_haas_asr.py で導入）")
+                "（python src/setup_speech_cpp.py で導入）")
             return ""
         self.root.after(0, self._log, "日本語の清書にHaasを使用")
         return haas_model_dir(MODELS_DIR)
@@ -2284,7 +2296,7 @@ class MeetingRecorderGUI:
         ttk.Checkbutton(rt_notes, text="日本語の清書（確定後の補正）に高精度なHaasを使う",
             variable=var_haas).pack(anchor="w")
         ttk.Label(rt_notes,
-            text="※ ReazonSpeech選択時のみ。Haas選択時は途中字幕を省き確定字幕のみ高精度に認識（初回: python src/setup_haas_asr.py）",
+            text="※ ReazonSpeech選択時のみ。Haas選択時は確定字幕のみ高精度に認識（導入: setup_speech_cpp.py / setup_haas_asr.py）",
             font=("BIZ UDゴシック", 8), foreground="#6b7280").pack(anchor="w")
 
         ttk.Label(frame, text="後処理ASR:").grid(
@@ -2305,12 +2317,21 @@ class MeetingRecorderGUI:
         combo_haas_mode.grid(row=10, column=1, columnspan=2, padx=(10, 0), pady=4)
         combo_haas_mode.current(current_haas_mode)
 
-        ttk.Label(frame, text="Whisper 実行デバイス:").grid(
+        ttk.Label(frame, text="Haas実行デバイス:").grid(
             row=11, column=0, sticky="w", pady=4)
+        current_haas_dev = next((i for i, (_, v) in enumerate(HAAS_DEVICES)
+                                 if v == self.HAAS_DEVICE), 0)
+        combo_haas_dev = ttk.Combobox(frame, width=32, state="readonly",
+            values=[label for label, _ in HAAS_DEVICES])
+        combo_haas_dev.grid(row=11, column=1, columnspan=2, padx=(10, 0), pady=4)
+        combo_haas_dev.current(current_haas_dev)
+
+        ttk.Label(frame, text="Whisper 実行デバイス:").grid(
+            row=12, column=0, sticky="w", pady=4)
         device_var = tk.StringVar(value=self.WHISPER_DEVICE)
         ttk.Combobox(frame, width=32, state="readonly", textvariable=device_var,
                      values=("cpu", "cuda")).grid(
-                         row=11, column=1, columnspan=2, padx=(10, 0), pady=4)
+                         row=12, column=1, columnspan=2, padx=(10, 0), pady=4)
 
         translation_frame = ttk.LabelFrame(dlg, text=" 英語 → 日本語の字幕翻訳 ", padding=10)
         translation_frame.pack(padx=15, pady=(0, 10), fill="x")
@@ -2355,6 +2376,7 @@ class MeetingRecorderGUI:
             old_backend = self.REALTIME_BACKEND
             old_haas = self.HAAS_REFINE
             old_haas_mode = self.HAAS_MODE
+            old_haas_device = self.HAAS_DEVICE
             self.DHASH_THRESHOLD = var_dhash.get()
             self.AUDIO_GAIN = var_gain.get()
             self.JPEG_QUALITY = var_jpeg.get()
@@ -2364,6 +2386,7 @@ class MeetingRecorderGUI:
             self.POSTPROCESS_BACKEND = POSTPROCESS_BACKENDS[combo_post.current()][1]
             self.HAAS_REFINE = var_haas.get()
             self.HAAS_MODE = HAAS_MODES[combo_haas_mode.current()][1]
+            self.HAAS_DEVICE = HAAS_DEVICES[combo_haas_dev.current()][1]
             self.TRANSLATION_MODEL = TRANSLATION_MODELS[combo_translation.current()][1]
             device_changed = self.WHISPER_DEVICE != device_var.get()
             if device_changed:
@@ -2379,7 +2402,8 @@ class MeetingRecorderGUI:
                     self.combo_caption.current(idx)
             if (old_backend != self.REALTIME_BACKEND or device_changed
                     or old_haas != self.HAAS_REFINE
-                    or old_haas_mode != self.HAAS_MODE):
+                    or old_haas_mode != self.HAAS_MODE
+                    or old_haas_device != self.HAAS_DEVICE):
                 self._preloaded_transcriber = None
             self.SUMMARY_PROVIDER = SUMMARY_PROVIDERS[combo_prov.current()][1]
             self.SUMMARY_MODEL = entry_model.get().strip()
@@ -3650,8 +3674,11 @@ class MeetingRecorderGUI:
                 if not allow_partials:
                     mode_label = dict((v, k) for k, v in HAAS_MODES).get(
                         self.HAAS_MODE, self.HAAS_MODE)
+                    first = next(iter(sessions), None)
+                    engine_label = getattr(getattr(first, "haas", None), "backend_label", "")
+                    suffix = f" / {engine_label}" if engine_label else ""
                     self.root.after(0, self._log,
-                        f"Haasリアルタイム: 確定字幕のみ高精度モード（{mode_label}）")
+                        f"Haasリアルタイム: 確定字幕のみ高精度モード（{mode_label}{suffix}）")
             if self.REALTIME_CAPTION_MODE == "partial_only":
                 self.root.after(0, self._log,
                     "[注意] 字幕表示が「途中のみ（確定は非表示）」のため、確定字幕は右側欄に表示されません（議事録HTMLには保存されます）")

@@ -50,9 +50,12 @@ class FastJapaneseEnglishASR:
                  min_silence: float = 0.35, max_speech: float = 12.0,
                  hotwords_file: str = "", replacements: dict | None = None,
                  haas_dir: str = "", haas_live: bool = False,
-                 haas_mode: str = "verbatim"):
+                 haas_mode: str = "verbatim", haas_device: str = "auto",
+                 haas_keywords: str = ""):
         if haas_live and not haas_dir:
-            raise ValueError("haas_live には haas_dir が必要です")
+            from .speech_cpp import speech_cpp_installed
+            if not speech_cpp_installed(models_dir):
+                raise ValueError("haas_live には haas_dir が必要です")
         try:
             import sherpa_onnx
         except ImportError as exc:
@@ -72,9 +75,11 @@ class FastJapaneseEnglishASR:
             from .punct import JapanesePunctuator
             self.punctuator = JapanesePunctuator(
                 os.path.join(models_dir, "mojicast-punct-onnx"), self.threads)
-        if haas_dir:
-            from .haas import HaasJapaneseASR
-            self.haas = HaasJapaneseASR(haas_dir, threads=self.threads, mode=haas_mode)
+        if haas_dir or self.haas_live:
+            from .haas import create_haas_asr
+            self.haas = create_haas_asr(
+                models_dir, threads=self.threads, mode=haas_mode,
+                device=haas_device, keywords=haas_keywords, haas_dir=haas_dir)
 
         self._min_silence = min_silence
         self._max_speech = max_speech

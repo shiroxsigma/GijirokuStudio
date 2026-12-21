@@ -30,6 +30,42 @@ def haas_installed(models_dir: str) -> bool:
     return all(os.path.isfile(os.path.join(folder, name)) for name in HAAS_FILES)
 
 
+def any_haas_installed(models_dir: str) -> bool:
+    """True when either speech.cpp (Vulkan/CPU GGUF) or ONNX Haas is installed."""
+    from .speech_cpp import speech_cpp_installed
+    return speech_cpp_installed(models_dir) or haas_installed(models_dir)
+
+
+def create_haas_asr(models_dir: str, *, threads: int = 4, mode: str = "intended",
+                    device: str = "auto", keywords: str = "",
+                    haas_dir: str = ""):
+    """Instantiate embedded speech.cpp Haas (Vulkan/CPU) when installed, else ONNX."""
+    from .speech_cpp import (
+        SpeechCppHaasASR, speech_cpp_bin_dir, speech_cpp_dir,
+        speech_cpp_installed, speech_cpp_model_path,
+    )
+    default_onnx = os.path.normpath(haas_model_dir(models_dir))
+    default_scpp = os.path.normpath(speech_cpp_dir(models_dir))
+    norm_arg = os.path.normpath(haas_dir) if haas_dir else ""
+    prefer_speech_cpp = (
+        speech_cpp_installed(models_dir)
+        and (not norm_arg or norm_arg in (default_onnx, default_scpp))
+    )
+    if prefer_speech_cpp:
+        try:
+            return SpeechCppHaasASR(
+                speech_cpp_model_path(models_dir),
+                speech_cpp_bin_dir(models_dir),
+                threads=threads, device=device, mode=mode, keywords=keywords,
+            )
+        except Exception as exc:
+            if not haas_installed(models_dir):
+                raise
+            print(f"[Haas] speech.cpp の読み込みに失敗したため ONNX 版へフォールバックします: {exc}")
+    target_dir = haas_dir if (haas_dir and norm_arg != default_scpp) else haas_model_dir(models_dir)
+    return HaasJapaneseASR(target_dir, threads=threads, mode=mode)
+
+
 def _layernorm(x, w, b, eps=1e-5):
     m = x.mean(-1, keepdims=True)
     v = ((x - m) ** 2).mean(-1, keepdims=True)
@@ -95,6 +131,8 @@ class HaasJapaneseASR:
         if mode == "intended" and "mode_tags.prednet_term" not in w:
             raise ValueError("このHaasモデルは intended モードに対応していません")
         self.mode = mode
+        self.device_name = "CPU"
+        self.backend_label = "ONNX (CPU)"
         self._lock = threading.Lock()
 
         self.window = np.zeros(512, np.float32)

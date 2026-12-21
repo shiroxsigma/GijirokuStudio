@@ -271,26 +271,31 @@ class _FastPostEngine:
 
     def __init__(self, terms, report, haas=False):
         from ..asr.fast import FastJapaneseEnglishASR
-        from ..asr.haas import haas_installed, haas_model_dir
+        from ..asr.haas import any_haas_installed, haas_model_dir
+        from ..asr.speech_cpp import format_haas_keywords
         cfg = load_app_settings()
         replacements = {alias: term["form"] for term in terms
                         for alias in term.get("aliases", [])
                         if alias and alias != term["form"]}
         haas_dir = ""
         if haas:
-            if not haas_installed(MODELS_DIR):
+            if not any_haas_installed(MODELS_DIR):
                 raise RuntimeError(
-                    "Haas日本語モデルが未導入です。python src/setup_haas_asr.py を実行してください")
+                    "Haas日本語モデルが未導入です。python src/setup_speech_cpp.py（または setup_haas_asr.py）を実行してください")
             haas_dir = haas_model_dir(MODELS_DIR)
         haas_mode = cfg.get("haas_mode", "intended")
         if haas_mode not in ("intended", "verbatim"):
             haas_mode = "verbatim"
+        haas_device = str(cfg.get("haas_device", "auto"))
+        haas_keywords = format_haas_keywords(terms) if haas else ""
         report(None, "Haas日本語モデルを読み込み中..." if haas else "高速ASRモデルを読み込み中...")
         self.model = FastJapaneseEnglishASR(
             MODELS_DIR,
             threads=cfg.get("fast_asr_threads", 4), replacements=replacements,
-            haas_dir=haas_dir, haas_mode=haas_mode)
-        self.name = ("Haas-ja v1.5 4bit (日本語) / Parakeet (英語)" if haas
+            haas_dir=haas_dir, haas_mode=haas_mode,
+            haas_device=haas_device, haas_keywords=haas_keywords)
+        backend_tag = getattr(self.model.haas, "backend_label", "ONNX") if haas else ""
+        self.name = (f"Haas-ja v1.5 {backend_tag} (日本語) / Parakeet (英語)" if haas
                      else "高速ASR (ReazonSpeech / Parakeet)")
         self.report = report
 

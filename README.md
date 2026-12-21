@@ -78,22 +78,40 @@ Pipenvでの `.venv` の作成、`Pipfile.lock` の `default`・`local` に固�
 エラー時はその段階で停止し、内容を表示します。完了後は `RUN_EXE.bat` で起動してください。
 コマンドから終了待ちを省略する場合は `SETUP.bat --no-pause` を使えます。
 
-### 高精度日本語文字起こし（Haas-ja v1.5 4bit）
+### 高精度日本語文字起こし（Haas-ja v1.5: speech.cpp 内蔵 / ONNX）
+
+#### 1. speech.cpp 組み込み版（推奨・Vulkan GPU / CPU 対応・カスタム語彙対応）
+
+`python src/setup_speech_cpp.py` は [nyosegawa/speech.cpp](https://github.com/nyosegawa/speech.cpp)（Windows x64 Vulkan 版の `speech.dll` 一式）と
+[sakasegawa/Haas-ja-v1.5-GGUF](https://huggingface.co/sakasegawa/Haas-ja-v1.5-GGUF)（`Q8_0` 約 684MB、SHA-256 検証済み）を `models/fast_ja_en/speech_cpp/` に導入します。
+GijirokuStudio から `ctypes` でインプロセス呼び出しするため外部サーバーは不要で、以下が有効になります。
+
+- **Vulkan（GPU / 内蔵 GPU）アクセラレーション**（CPU 負荷を抑えて高速推論、非対応時は自動で CPU へフォールバック）
+- **`Haas実行デバイス` 設定**: `自動（Vulkan GPU優先）` / `内蔵GPU優先（Vulkan iGPU）` / `CPUのみ`
+- **用語辞書（`glossary.csv`）の推論時ブースト**: `表記=読み` を Haas のカスタム語彙（`keywords`）として直接渡せます
+
+#### 2. ONNX 4bit 版（フォールバック・CPU 専用）
 
 `python src/setup_haas_asr.py` は [StudioYebisu-ship-it/Haas-ja-v1.5-Ternary-4bit](https://huggingface.co/StudioYebisu-ship-it/Haas-ja-v1.5-Ternary-4bit)
 （Apache-2.0）の4bit重み（約323MB、リビジョンとSHA-256を固定）をダウンロードし、
 一時環境（numpy + onnx のみ）で ONNX に無劣化変換して `models/fast_ja_en/haas-ja-v1.5-q4-onnx/` に置きます。
-実行時は PyTorch 不要で、既存の onnxruntime・sentencepiece・numpy だけで動きます。
+`speech.cpp` が未導入の環境では自動でこちらが使われます。
 
 - **後処理**: 設定の「後処理ASR」で「高精度 日本語（Haas）/英語（Parakeet）」を選択（CLIは `--postprocess-backend haas_ja`）。
   日本語は Haas、英語は Parakeet で認識します。
 - **リアルタイム（直接 Haas・確定のみ高精度）**: 設定の「リアルタイムASR」で「高精度 日本語（Haas・確定のみ）/英語（Parakeet）」を選択。
-  途中字幕を省いて CPU を確定認識に集中させ、長めの文脈区間（無音 0.7秒・最大 20秒）＋前後マージン付きで高精度に日本語の確定字幕を表示します（英語は Parakeet）。
+  途中字幕を省いて確定認識に集中させ、文脈区間（無音 0.5秒・最大 15秒）＋前後マージン付きで高精度に日本語の確定字幕を表示します（英語は Parakeet）。
   「Haas認識スタイル」で **整文（フィラー除去・読みやすい）**（既定）と **逐語** を切り替えられます。
 - **リアルタイム（ReazonSpeech + Haas 清書）**: リアルタイムASRは「高速 日本語/英語（ReazonSpeech）」のまま、
   「日本語の清書（確定後の補正）に高精度なHaasを使う」をONにすると、途中字幕・最初の確定字幕は
   高速な ReazonSpeech、発話の切れ目の清書だけを Haas で置き換えます。
-- Haas はタイムスタンプ・ホットワードに非対応です。時刻は区間単位で付き、用語辞書は置換として適用されます。
+
+```powershell
+# 推奨: speech.cpp 組み込み版（Vulkan GPU / CPU・カスタム語彙対応）
+python src/setup_speech_cpp.py
+# 軽量な Q4_K（約379MB）を選ぶ場合
+python src/setup_speech_cpp.py --quant q4_k
+```
 
 手動で導入する場合:
 
@@ -356,6 +374,7 @@ pipenv run python src/main.py --import-video "D:\Videos\meeting.mp4" --video-sna
 | `fast_asr_threads` | `4` | 高速な日英文字起こしに使うCPUスレッド数 |
 | `haas_refine` | `false` | リアルタイム高速版で、日本語の確定後清書に Haas を使う |
 | `haas_mode` | `intended` | Haas の認識スタイル。`intended`（フィラー除去・整文）/ `verbatim`（逐語） |
+| `haas_device` | `auto` | `speech.cpp` 導入時の Haas 実行デバイス。`auto`（Vulkan GPU優先）/ `igpu`（内蔵GPU優先）/ `cpu`（CPUのみ） |
 | `server_link_enabled` | `false` | GUI の後処理ボタンをサーバー送信モードに切り替える |
 | `server_url` | `http://127.0.0.1:8443` | サーバー連携時の送信先アドレス |
 | `network` | `mode="inherit"` | 通信・プロキシ設定（メニュー **設定 → 通信・プロキシ設定...** から設定。`inherit` / `direct` / `manual`・認証情報の Windows DPAPI 暗号化保存・`no_proxy`・社内CA証明書 PEM・接続テストに対応） |
