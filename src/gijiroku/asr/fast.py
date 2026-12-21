@@ -96,7 +96,7 @@ class FastJapaneseEnglishASR:
                 min_speech_duration=0.25, window_size=self.window_size,
                 max_speech_duration=self._max_speech),
             sample_rate=self.sample_rate, num_threads=1)
-        return self.sherpa.VoiceActivityDetector(cfg, buffer_size_in_seconds=30)
+        return self.sherpa.VoiceActivityDetector(cfg, buffer_size_in_seconds=60)
 
     def _init_session(self):
         self.vad = self._make_vad()
@@ -104,6 +104,7 @@ class FastJapaneseEnglishASR:
         self._history = np.zeros(0, dtype=np.float32)
         self._history_offset = 0
         self._audio_pos = 0
+        self._speech_samples = 0
         self._last_partial = 0
         self._early_lang = None
         self._group = []
@@ -418,6 +419,7 @@ class FastJapaneseEnglishASR:
                 self._group.append((start, end, lang, text))
                 self._last_lang = lang
             self._last_final_end = max(self._last_final_end, end)
+            self._speech_samples = 0
             self._early_lang = None
             self._partial_prev = ""
             self._partial_stable = ""
@@ -435,24 +437,49 @@ class FastJapaneseEnglishASR:
             self._push_history(chunk)
             self._audio_pos += len(chunk)
             if self.vad.is_speech_detected():
-                cur = np.asarray(self.vad.current_segment.samples, dtype=np.float32)
-                if lang_hint not in ("ja", "en") and self._early_lang is None \
-                        and len(cur) >= 2 * self.sample_rate:
-                    self._early_lang = self._identify(cur)
+                self._speech_samples += len(chunk)
+                need_early_lid = (
+                    lang_hint not in ("ja", "en")
+                    and self._early_lang is None
+                    and self._speech_samples >= 2 * self.sample_rate
+                )
                 lang = (lang_hint if lang_hint in ("ja", "en")
                         else (self._early_lang or self._last_lang or "ja"))
                 use_haas_partial = (self.haas_live and self.haas is not None
                                     and lang == "ja")
                 p_every = self.haas_partial_every if use_haas_partial else self.partial_every
                 p_window = self.haas_partial_window if use_haas_partial else self.partial_window
-                if (self.partials_enabled
-                        and self._audio_pos - self._last_partial >= p_every * self.sample_rate
-                        and len(cur) >= self.sample_rate // 2):
-                    self._last_partial = self._audio_pos
-                    draft = cur[-int(p_window * self.sample_rate):]
-                    text = self._decode_lang(draft, lang, punctuate=False)
-                    if text:
-                        events.append(self._partial_event(text, lang))
+                need_partial = (
+                    self.partials_enabled
+                    and self._audio_pos - self._last_partial >= p_every * self.sample_rate
+                    and self._speech_samples >= self.sample_rate // 2
+                )
+                # Only materialize current_segment.samples when LID or a partial
+                # decode is actually due; copying it every 32 ms is O(N^2) on
+                # long utterances and starves live Haas decoding.
+                if need_early_lid or need_partial:
+                    cur = np.asarray(self.vad.current_segment.samples, dtype=np.float32)
+                    self._speech_samples = len(cur)
+                    if need_early_lid and len(cur) >= 2 * self.sample_rate:
+                        self._early_lang = self._identify(cur)
+                        lang = self._early_lang
+                        use_haas_partial = (self.haas_live and self.haas is not None
+                                            and lang == "ja")
+                        p_every = self.haas_partial_every if use_haas_partial else self.partial_every
+                        p_window = self.haas_partial_window if use_haas_partial else self.partial_window
+                        need_partial = (
+                            self.partials_enabled
+                            and self._audio_pos - self._last_partial >= p_every * self.sample_rate
+                            and len(cur) >= self.sample_rate // 2
+                        )
+                    if need_partial and len(cur) >= self.sample_rate // 2:
+                        self._last_partial = self._audio_pos
+                        draft = cur[-int(p_window * self.sample_rate):]
+                        text = self._decode_lang(draft, lang, punctuate=False)
+                        if text:
+                            events.append(self._partial_event(text, lang))
+            else:
+                self._speech_samples = 0
             events.extend(self._drain(lang_hint))
             # Long narration may never contain a two-second pause. Refine a
             # bounded group as soon as finalized spans reach refine_max;

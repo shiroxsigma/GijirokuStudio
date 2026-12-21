@@ -85,8 +85,8 @@ HAAS_MODES = (
 
 CAPTION_MODES = (
     ("途中＋確定", "both"),
-    ("途中のみ（確定なし）", "partial_only"),
     ("確定のみ", "final_only"),
+    ("途中のみ（確定は非表示）", "partial_only"),
 )
 
 LANG_OPTIONS = [
@@ -1165,11 +1165,11 @@ class MeetingRecorderGUI:
             if not haas_installed(MODELS_DIR):
                 raise RuntimeError(
                     "Haas日本語モデルが未導入です。python src/setup_haas_asr.py を実行してください")
-            # Wider VAD silence/speech bounds keep full sentence context for
-            # final-only high-accuracy Haas recognition.
+            # Balanced VAD silence/speech bounds keep sentence context without
+            # stalling live finalized captions for 30+ seconds on fast speech.
             return FastJapaneseEnglishASR(
                 model_dir, threads=self.FAST_ASR_THREADS,
-                min_silence=0.7, max_speech=20.0,
+                min_silence=0.5, max_speech=15.0,
                 hotwords_file=hotwords, replacements=replacements,
                 haas_dir=haas_model_dir(MODELS_DIR), haas_live=True,
                 haas_mode=haas_mode)
@@ -2369,6 +2369,14 @@ class MeetingRecorderGUI:
             if device_changed:
                 self.WHISPER_DEVICE = device_var.get()
                 self.WHISPER_COMPUTE = "float16" if self.WHISPER_DEVICE == "cuda" else "int8"
+            if (self.REALTIME_BACKEND == "haas_ja"
+                    and (old_backend != "haas_ja"
+                         or self.REALTIME_CAPTION_MODE == "partial_only")):
+                self.REALTIME_CAPTION_MODE = "final_only"
+                if hasattr(self, "combo_caption"):
+                    idx = next(i for i, (_, m) in enumerate(CAPTION_MODES)
+                               if m == "final_only")
+                    self.combo_caption.current(idx)
             if (old_backend != self.REALTIME_BACKEND or device_changed
                     or old_haas != self.HAAS_REFINE
                     or old_haas_mode != self.HAAS_MODE):
@@ -2525,7 +2533,7 @@ class MeetingRecorderGUI:
     def _clear_partial_transcript(self, speaker=""):
         tag = "partial_" + (speaker or "mixed")
         ranges = self.transcript_area.tag_ranges(tag)
-        for start, end in zip(ranges[0::2], ranges[1::2]):
+        for start, end in reversed(list(zip(ranges[0::2], ranges[1::2]))):
             self.transcript_area.delete(start, end)
 
     def _log_transcript(self, text, speaker="", seconds=None, language="", row_id="",
@@ -3644,6 +3652,9 @@ class MeetingRecorderGUI:
                         self.HAAS_MODE, self.HAAS_MODE)
                     self.root.after(0, self._log,
                         f"Haasリアルタイム: 確定字幕のみ高精度モード（{mode_label}）")
+            if self.REALTIME_CAPTION_MODE == "partial_only":
+                self.root.after(0, self._log,
+                    "[注意] 字幕表示が「途中のみ（確定は非表示）」のため、確定字幕は右側欄に表示されません（議事録HTMLには保存されます）")
 
             file_mode = "a" if append else "w"
             self.transcription_file = open(

@@ -67,6 +67,24 @@ class CaptionModeDisplayTests(unittest.TestCase):
     def test_both(self):
         self.check_mode("both")
 
+    def test_haas_final_only_displays_finalized_text_in_right_pane(self):
+        from gijiroku.asr.realtime import PartialLeakageGuard
+        gui = self.gui
+        gui.REALTIME_BACKEND = "haas_ja"
+        gui.REALTIME_CAPTION_MODE = "final_only"
+        gui._rt_lang = "ja"
+        gui.TRANSLATION_ENABLED = False
+        gui._leakage_guard = PartialLeakageGuard()
+        gui._record_fast_results([
+            FastASREvent("partial", "途中のテキスト", "ja"),
+            FastASREvent("final", "確定した日本語の発言です。", "ja", 16000, 48000),
+        ], speaker="相手")
+        gui.root.update()
+        shown = gui.transcript_area.get("1.0", "end")
+        self.assertNotIn("途中のテキスト", shown)
+        self.assertIn("[相手] 確定した日本語の発言です。", shown)
+        self.assertIn("確定した日本語の発言です。", gui.transcription_file.getvalue())
+
     def test_selecting_final_only_clears_drafts_and_restores_selection_on_restart(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "settings.json"
@@ -88,6 +106,11 @@ class CaptionModeDisplayTests(unittest.TestCase):
                 reopened_root = tk.Toplevel(root)
                 reopened = MeetingRecorderGUI(reopened_root)
                 self.assertEqual(reopened.combo_caption.current(), index)
+
+    def test_caption_modes_include_final_only_and_clear_partial_only_label(self):
+        modes = dict((mode, label) for label, mode in CAPTION_MODES)
+        self.assertIn("final_only", modes)
+        self.assertIn("非表示", modes["partial_only"])
 
 
 class CaptionModeBacklogTests(unittest.TestCase):

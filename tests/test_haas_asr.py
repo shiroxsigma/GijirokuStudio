@@ -208,6 +208,50 @@ class HaasRefineTests(unittest.TestCase):
         gui._update_asr_load({"": q}, {"": session})
         self.assertTrue(session.partials_enabled)
 
+    def test_accept_avoids_copying_current_segment_every_frame_in_final_only(self):
+        haas = Mock()
+        session = self.make_session(haas)
+        session.haas_live = True
+        session.partials_enabled = False
+        session._identify = Mock(return_value="ja")
+        sr = SAMPLE_RATE
+
+        class _CountingVad:
+            def __init__(self):
+                self.segment_reads = 0
+                self._buf = []
+
+            def accept_waveform(self, chunk):
+                self._buf.append(chunk)
+
+            def is_speech_detected(self):
+                return True
+
+            @property
+            def current_segment(self):
+                self.segment_reads += 1
+                from types import SimpleNamespace
+                return SimpleNamespace(samples=np.concatenate(self._buf))
+
+            def empty(self):
+                return True
+
+        # With explicit Japanese hint and partials disabled, current_segment is never read.
+        vad_ja = _CountingVad()
+        session.vad = vad_ja
+        session.accept(np.zeros(5 * sr, dtype=np.float32), lang_hint="ja")
+        self.assertEqual(vad_ja.segment_reads, 0)
+
+        # With auto language detection and partials disabled, current_segment is read once for LID.
+        session._init_session = lambda: None
+        session._speech_samples = 0
+        session._early_lang = None
+        vad_auto = _CountingVad()
+        session.vad = vad_auto
+        session.accept(np.zeros(5 * sr, dtype=np.float32), lang_hint=None)
+        self.assertEqual(vad_auto.segment_reads, 1)
+        session._identify.assert_called_once()
+
     def test_postprocess_backend_is_registered(self):
         self.assertIn("haas_ja", POSTPROCESS_BACKENDS)
         self.assertIn("haas_ja", FAST_BACKENDS)
