@@ -25,24 +25,24 @@ if not exist "src\setup_translation.py" goto failed
 if not exist "src\setup_haas_asr.py" goto failed
 if not exist "src\setup_ffmpeg.py" goto failed
 
-echo [1/6] Python 3.13 を確認
+echo [1/6] Python 3.14 を確認
 set "SETUP_STEP=Python・Pipenvの確認"
-py -3.13 -c "import sys, struct; sys.exit(0 if sys.version_info[:2] == (3, 13) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
+py -3.14 -c "import sys, struct; sys.exit(0 if sys.version_info[:2] == (3, 14) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
 if not errorlevel 1 goto use_launcher
-python -c "import sys, struct; sys.exit(0 if sys.version_info[:2] == (3, 13) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
+python -c "import sys, struct; sys.exit(0 if sys.version_info[:2] == (3, 14) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
 if errorlevel 1 goto python_missing
 set "SETUP_HOST=python"
 goto check_pipenv
 
 :use_launcher
-set "SETUP_HOST=py -3.13"
+set "SETUP_HOST=py -3.14"
 
 :check_pipenv
 if exist "%SETUP_PYTHON%" goto check_existing_python
 goto ensure_pipenv
 
 :check_existing_python
-"%SETUP_PYTHON%" -c "import sys, struct; sys.exit(0 if sys.version_info[:2] == (3, 13) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
+"%SETUP_PYTHON%" -c "import sys, struct; sys.exit(0 if sys.version_info[:2] == (3, 14) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
 if errorlevel 1 goto python_invalid
 
 :ensure_pipenv
@@ -53,15 +53,15 @@ if errorlevel 1 goto failed
 set "SETUP_STEP=Pipenvの準備"
 %SETUP_HOST% -m pipenv --version >nul 2>&1
 if not errorlevel 1 goto sync_dependencies
-%SETUP_HOST% -m pip install --user "pipenv==2025.0.4"
+%SETUP_HOST% -m pip install --user "pipenv==2026.14.3"
 if errorlevel 1 goto failed
 
 :sync_dependencies
 echo [3/6] Pipfile.lockから実行用ライブラリを導入
 set "SETUP_STEP=Pipenvでの仮想環境・実行用ライブラリの導入"
-%SETUP_HOST% -m pipenv sync --python 3.13 --categories "default local preview"
+%SETUP_HOST% -m pipenv sync --python 3.14 --categories "default local preview"
 if errorlevel 1 goto failed
-"%SETUP_PYTHON%" -c "import sys, struct; sys.exit(0 if sys.version_info[:2] == (3, 13) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
+"%SETUP_PYTHON%" -c "import sys, struct; sys.exit(0 if sys.version_info[:2] == (3, 14) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
 if errorlevel 1 goto python_invalid
 
 echo [4/6] 日英文字起こしモデルを導入
@@ -93,12 +93,12 @@ endlocal
 exit /b 0
 
 :python_missing
-echo [エラー] Python 3.13 の64bit版が見つかりません。
-echo Python 3.13 の64bit版をインストールして、このbatを再実行してください。
+echo [エラー] Python 3.14 の64bit版が見つかりません。
+echo Python 3.14 の64bit版をインストールして、このbatを再実行してください。
 goto failed
 
 :python_invalid
-echo [エラー] 既存の .venv がPython 3.13の64bit版ではないか、起動できません。
+echo [エラー] 既存の .venv がPython 3.14の64bit版ではないか、起動できません。
 echo .venv を別名に退避してから再実行してください。
 goto failed
 

@@ -76,7 +76,7 @@ def convert_in_temporary_environment(model, converted):
         subprocess.check_call([str(python), "-m", "pip", "install", "torch>=2.6",
                                "--index-url", "https://download.pytorch.org/whl/cpu"])
         subprocess.check_call([str(python), "-m", "pip", "install",
-                               "ctranslate2==4.8.2", "transformers>=4.40,<5",
+                               "ctranslate2==4.9.4", "transformers>=4.40,<5",
                                "sentencepiece>=0.2", "sacremoses"])
         subprocess.check_call([str(python), str(Path(__file__).resolve()),
                                "--_convert", model, str(converted)])
@@ -117,7 +117,7 @@ def main():
         return
 
     subprocess.check_call([sys.executable, "-m", "pip", "install",
-                           "ctranslate2==4.8.2", "sentencepiece>=0.2", "sacremoses"])
+                           "ctranslate2==4.9.4", "sentencepiece>=0.2", "sacremoses"])
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as staging:
         converted = Path(staging) / "converted"

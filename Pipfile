@@ -12,18 +12,18 @@ sounddevice = "*"
 numpy = "*"
 scipy = "*"
 faster-whisper = "*"
-pywebrtc-audio = "==0.1.0"
+pywebrtc-audio = "==0.2.0"
 
 [local]
 # 初期導入で使うローカルASR・英日翻訳。変換専用ライブラリは含めない。
-sherpa-onnx = "==1.13.6"
-ctranslate2 = "==4.8.2"
-sentencepiece = "==0.2.2"
+sherpa-onnx = "==2.0.4"
+ctranslate2 = "==4.9.4"
+sentencepiece = "==0.2.3"
 sacremoses = "==0.2.0"
 
 [optional]
 # 高速な日本語/英語ASR（リアルタイム・後処理共通、setup_fast_asr.py でも導入可能）
-sherpa-onnx = "==1.13.6"
+sherpa-onnx = "==2.0.4"
 # AI要約で summary_provider="claude" を選ぶ場合のみ必要
 # （Ollama とローカル完結の利用時は不要）
 anthropic = "*"
@@ -39,5 +39,5 @@ windows-capture = "==2.0.1"
 [dev-packages]
 
 [requires]
-python_version = "3.13"
-python_full_version = "3.13.13"
+python_version = "3.14"
+python_full_version = "3.14.10"

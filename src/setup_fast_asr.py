@@ -39,7 +39,7 @@ def download_archive(dirname, label):
 
 def main():
     apply_saved_network_settings()
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "sherpa-onnx==1.13.6"])
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "sherpa-onnx==2.0.4"])
     os.makedirs(MODELS_DIR, exist_ok=True)
     download_archive(REAZON_DIR, "ReazonSpeech日本語 INT8")
     download_archive(PARAKEET_DIR, "Parakeet英語 INT8")

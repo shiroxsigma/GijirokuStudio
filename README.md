@@ -25,7 +25,7 @@
 ## 🖥️ 動作環境
 
 - Windows 10 / 11
-- Python 3.13
+- Python 3.14
 - FFmpeg（`SETUP.bat` がプロジェクト直下に自動導入）
 - マイク・スピーカーが利用可能なオーディオ環境
 
@@ -69,7 +69,7 @@ docs/                     仕様書・実機検証手順
 ## 📦 セットアップ
 
 初期導入は、プロジェクト直下の **`SETUP.bat` をダブルクリック**してください。
-Python 3.13 の64bit版が必要です。`SETUP.bat` は動作する `ffmpeg.exe` がプロジェクト直下にあれば再利用し、必要な場合は Windows 用 FFmpeg をダウンロードして検証・配置します。
+Python 3.14 の64bit版が必要です。`SETUP.bat` は動作する `ffmpeg.exe` がプロジェクト直下にあれば再利用し、必要な場合は Windows 用 FFmpeg をダウンロードして検証・配置します。
 初回はインターネットに接続し、完了するまでウィンドウを閉じずに待ってください。
 
 Pipenvでの `.venv` の作成、`Pipfile.lock` の `default`・`local` に固定した実行用ライブラリ、日英文字起こしモデル、
@@ -98,7 +98,7 @@ Pipenvでの `.venv` の作成、`Pipfile.lock` の `default`・`local` に固�
 
 ```bash
 # 1) 仮想環境を作成して依存パッケージをインストール
-python -m pipenv --python 3.13     # open_py313.bat と同等
+python -m pipenv --python 3.14
 pipenv sync --categories "default local preview" # 録音・ローカルASR・翻訳・会議プレビューを導入
 ```
 
