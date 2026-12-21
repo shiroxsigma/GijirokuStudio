@@ -16,6 +16,40 @@ ROLE_TRACK_SELF = "audio_self.mp3"
 ROLE_TRACK_OTHER = "audio_other.mp3"
 
 
+_WINDOW_SUFFIX_RE = re.compile(
+    r"""
+    (?:\s*(?:\||-|—|–)\s*
+        (?:
+            (?:他\s*\d+\s*ページ\s*(?:-|—|–)\s*)?
+            (?:(?:個人|職場|仕事|プロファイル\s*\d*|Profile\s*\d*|Guest|ゲスト)\s*(?:-|—|–)\s*)?
+            Microsoft\s*Edge
+            | Microsoft\s*Teams(?:\s*[\(（][^\)）]*[\)）])?
+            | Google\s*Chrome
+            | Mozilla\s*Firefox
+            | Brave
+            | Vivaldi
+            | Opera
+            | Zoom(?:\s+Workplace)?
+            | Slack
+            | Discord
+            | Webex
+        )
+    )+$
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def clean_window_meeting_name(title):
+    """Normalize a window title and strip trailing app/browser suffixes."""
+    text = re.sub(r"[\u200b-\u200d\ufeff]", "", title or "")
+    text = " ".join(text.split())
+    if not text:
+        return ""
+    stripped = _WINDOW_SUFFIX_RE.sub("", text).strip(" -|—–")
+    return stripped or text
+
+
 def sanitize_name(name):
     """Make a string safe to embed in a Windows folder or file name."""
     cleaned = re.sub(r'[\\/:*?"<>|]', "_", name)

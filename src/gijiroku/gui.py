@@ -25,7 +25,7 @@ import pyaudiowpatch as pyaudio
 
 from .paths import (BASE_DIR, SRC_DIR, FFMPEG_PATH, SETTINGS_PATH, MODELS_DIR,
                     ROLE_SELF, ROLE_OTHER, ROLE_TRACK_SELF, ROLE_TRACK_OTHER,
-                    sanitize_name, find_report_file)
+                    sanitize_name, clean_window_meeting_name, find_report_file)
 from .audio.clock import CaptureClock, CapturePacket
 from .audio.microphone import MicrophoneGate
 from .audio.pipeline import (TimelineSource, RecordingProcessor,
@@ -298,6 +298,7 @@ class MeetingRecorderGUI:
         self._pipeline_ctx = None
         self._pipeline_thread = None
         self._last_record_dir = None
+        self._last_report_html = None
         self._queue_overflow_count = 0
         self._meeting_name = ""
         self._rt_lang = None  # None = auto (ja/en detect), else fixed lang code
@@ -649,6 +650,11 @@ class MeetingRecorderGUI:
             font=("BIZ UDゴシック", 10, "bold"), relief="raised", padx=10, pady=6,
             command=self._cancel_postprocess, state="disabled")
         self.btn_cancel_post.pack(side="right", padx=(6, 0))
+
+        self.btn_open_last_html = ttk.Button(
+            frame_ctrl, text="🌐 直前の議事録HTMLを開く",
+            command=self._open_last_report_html, state="disabled")
+        self.btn_open_last_html.pack(fill="x", pady=(4, 0))
 
         self.var_video_snapshots = tk.BooleanVar(value=True)
         self.chk_video_snapshots = ttk.Checkbutton(
@@ -1382,11 +1388,58 @@ class MeetingRecorderGUI:
             self.root.after(0, self._log, f"後処理完了 ({result})")
             self.root.after(0, self._finish_postprocess_ui, result)
 
+    def _set_last_report_html(self, path):
+        if path and os.path.isfile(path):
+            self._last_report_html = path
+            if getattr(self, "btn_open_last_html", None) is not None:
+                self.btn_open_last_html.config(
+                    state="normal",
+                    text=f"🌐 直前の議事録を開く: {os.path.basename(path)}")
+        else:
+            self._last_report_html = None
+            if getattr(self, "btn_open_last_html", None) is not None:
+                self.btn_open_last_html.config(
+                    state="disabled", text="🌐 直前の議事録HTMLを開く")
+
+    def _open_last_report_html(self):
+        path = self._last_report_html
+        if path and os.path.isfile(path):
+            os.startfile(path)
+        else:
+            messagebox.showinfo("議事録HTML", "まだ開ける議事録HTMLがありません。",
+                                parent=self.root)
+
+    def _show_recording_done_dialog(self, audio_sec, dir_name, html_path):
+        if html_path and os.path.isfile(html_path):
+            self._set_last_report_html(html_path)
+            name = os.path.basename(html_path)
+            if messagebox.askyesno(
+                "完了",
+                f"すべての記録が正常に保存されました。\n\n"
+                f"音声: 約{audio_sec:.0f}秒\n"
+                f"議事録HTML: {name}\n\n"
+                f"フォルダー:\n{dir_name}\n\n"
+                "今すぐ議事録HTMLを開きますか？",
+                parent=self.root,
+            ):
+                os.startfile(html_path)
+        else:
+            messagebox.showinfo(
+                "完了",
+                f"すべての記録が正常に保存されました。\n\n"
+                f"音声: 約{audio_sec:.0f}秒\n\nフォルダー:\n{dir_name}",
+                parent=self.root,
+            )
+
     def _finish_postprocess_ui(self, result):
         self.btn_postprocess.config(state="normal", text=self._recording_action_text())
         self.btn_import_video.config(state="normal", text=self._local_video_action_text())
         self.btn_cancel_post.config(state="disabled", text="✖ 中断")
         self.label_progress.config(text="" if result == "成功" else result)
+        if result == "成功" and self._last_record_dir:
+            html_path = find_report_file(self._last_record_dir, "html")
+            if html_path:
+                self._set_last_report_html(html_path)
         if result != "成功":
             self.progress_post.config(value=0)
         if not self.is_recording and not self.stop_event.is_set():
@@ -2291,7 +2344,7 @@ class MeetingRecorderGUI:
         self._window_choices = {label: target}
         self.combo_monitor.configure(values=self._monitor_choices + [label])
         self.combo_monitor.set(label)
-        clean_title = " ".join(title.split())
+        clean_title = clean_window_meeting_name(title)
         if clean_title:
             self.entry_meeting.delete(0, tk.END)
             self.entry_meeting.insert(0, clean_title)
@@ -2755,15 +2808,10 @@ class MeetingRecorderGUI:
         elif not self._close_after_save:
             report_html = report_outputs.get("html") if report_outputs else None
             final_html = os.path.join(dir_name, "transcription_final.html")
-            if report_html and os.path.exists(report_html):
-                html_note = f"\n\n議事録HTML: {os.path.basename(report_html)}"
-            elif os.path.exists(final_html):
-                html_note = "\n\n補正済みHTML: transcription_final.html"
-            else:
-                html_note = ""
-            self.root.after(0, messagebox.showinfo, "完了",
-                f"すべての記録が正常に保存されました。\n\n"
-                f"音声: 約{audio_sec:.0f}秒{html_note}\n\nフォルダー:\n{dir_name}")
+            target_html = (report_html if report_html and os.path.exists(report_html)
+                           else final_html if os.path.exists(final_html) else None)
+            self.root.after(0, self._show_recording_done_dialog,
+                            audio_sec, dir_name, target_html)
         self.root.after(0, self._reset_ui)
 
     # --------------------------------------------------- FFmpeg (Captura pattern)

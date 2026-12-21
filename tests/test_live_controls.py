@@ -61,7 +61,7 @@ class _FakeListbox:
 
 
 class WindowNameAutoFillTests(unittest.TestCase):
-    def test_picking_window_overwrites_existing_meeting_name(self):
+    def test_picking_window_overwrites_existing_meeting_name_and_strips_app_suffix(self):
         gui = MeetingRecorderGUI.__new__(MeetingRecorderGUI)
         gui.root = Mock()
         gui.preview = Mock()
@@ -75,9 +75,41 @@ class WindowNameAutoFillTests(unittest.TestCase):
         with patch("gijiroku.gui.pick_window", return_value=("定例ミーティング  \n  | Microsoft Teams", 12345)):
             gui._pick_record_window()
 
-        self.assertEqual(gui.entry_meeting.get(), "定例ミーティング | Microsoft Teams")
+        self.assertEqual(gui.entry_meeting.get(), "定例ミーティング")
         self.assertEqual(gui.combo_monitor.get(), "ウィンドウ: 定例ミーティング  \n  | Microsoft Teams")
         gui.preview.start_window.assert_called_once_with("定例ミーティング  \n  | Microsoft Teams", 12345)
+
+    def test_clean_window_meeting_name_handles_browsers_and_keeps_bare_app_name(self):
+        from gijiroku.paths import clean_window_meeting_name
+        self.assertEqual(
+            clean_window_meeting_name("企画レビュー - 他 3 ページ - 職場 - Microsoft\u200b Edge"),
+            "企画レビュー",
+        )
+        self.assertEqual(
+            clean_window_meeting_name("Q4 Sync - Google Chrome"),
+            "Q4 Sync",
+        )
+        self.assertEqual(
+            clean_window_meeting_name("Microsoft Teams"),
+            "Microsoft Teams",
+        )
+
+    def test_show_recording_done_dialog_offers_quick_open_when_html_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            html_path = Path(tmp) / "meeting_report_定例.html"
+            html_path.write_text("<h1>定例</h1>", encoding="utf-8")
+            gui = MeetingRecorderGUI.__new__(MeetingRecorderGUI)
+            gui.root = Mock()
+            gui.btn_open_last_html = Mock()
+            gui._last_report_html = None
+
+            with patch("gijiroku.gui.messagebox.askyesno", return_value=True) as ask, \
+                 patch("gijiroku.gui.os.startfile") as startfile:
+                gui._show_recording_done_dialog(42.0, tmp, str(html_path))
+
+            ask.assert_called_once()
+            startfile.assert_called_once_with(str(html_path))
+            self.assertEqual(gui._last_report_html, str(html_path))
 
 
 class LiveSubtitleModeSwitchTests(unittest.TestCase):
