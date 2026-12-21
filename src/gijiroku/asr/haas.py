@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 import unicodedata
 
 import numpy as np
@@ -94,6 +95,7 @@ class HaasJapaneseASR:
         if mode == "intended" and "mode_tags.prednet_term" not in w:
             raise ValueError("このHaasモデルは intended モードに対応していません")
         self.mode = mode
+        self._lock = threading.Lock()
 
         self.window = np.zeros(512, np.float32)
         self.window[56:456] = w["preprocessor.featurizer.window"]
@@ -218,8 +220,15 @@ class HaasJapaneseASR:
         wave = np.asarray(samples, dtype=np.float32).reshape(-1)
         if not len(wave) or not np.isfinite(wave).all():
             return ""
+        lock = getattr(self, "_lock", None)
         parts = []
-        for segment in split_long(wave):
-            feats, enc_len = self._features(segment)
-            parts.append(self._detokenize(self._decode(self._encode(feats, enc_len), enc_len)))
+        if lock is not None:
+            with lock:
+                for segment in split_long(wave):
+                    feats, enc_len = self._features(segment)
+                    parts.append(self._detokenize(self._decode(self._encode(feats, enc_len), enc_len)))
+        else:
+            for segment in split_long(wave):
+                feats, enc_len = self._features(segment)
+                parts.append(self._detokenize(self._decode(self._encode(feats, enc_len), enc_len)))
         return "".join(parts)

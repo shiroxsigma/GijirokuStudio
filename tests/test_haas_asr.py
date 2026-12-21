@@ -247,6 +247,42 @@ class SplitLongTests(unittest.TestCase):
         self.assertEqual(len(parts), 1)
         self.assertEqual(len(parts[0]), len(wave))
 
+    def test_concurrent_haas_transcribe_calls_are_serialized(self):
+        import threading
+        import time
+
+        model = object.__new__(HaasJapaneseASR)
+        model._lock = threading.Lock()
+        active = 0
+        max_active = 0
+
+        def fake_features(_seg):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            time.sleep(0.05)
+            active -= 1
+            return None, 0
+
+        model._features = fake_features
+        model._encode = lambda _f, _n: None
+        model._decode = lambda _e, _n: []
+        model._detokenize = lambda _ids: "ok"
+
+        wave = np.ones(1600, dtype=np.float32)
+        results = []
+        threads = [
+            threading.Thread(target=lambda: results.append(model.transcribe(wave)))
+            for _ in range(3)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(results, ["ok", "ok", "ok"])
+        self.assertEqual(max_active, 1)
+
     def test_long_audio_splits_at_quiet_point_without_losing_samples(self):
         sr = SAMPLE_RATE
         wave = np.ones(75 * sr, dtype=np.float32)

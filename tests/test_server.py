@@ -317,6 +317,53 @@ class LoopbackServerIntegrationTests(unittest.TestCase):
         self.assertEqual(resp.getheader("Content-Type"), "image/png")
         self.assertEqual(img, _PNG_BYTES)
 
+    def test_public_host_and_secure_cookie_work_for_reverse_proxy(self):
+        self.httpd.public_hosts = ("notes.example.com",)
+        self.httpd.secure_cookies = True
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+
+        body = json.dumps({"token": self.view_token}).encode("utf-8")
+        conn.request("POST", "/share", body=body, headers={
+            "Host": "notes.example.com",
+            "Content-Type": "application/json",
+            "Origin": "https://notes.example.com",
+        })
+        resp = conn.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 204)
+        set_cookie = resp.getheader("Set-Cookie") or ""
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("Secure", set_cookie)
+
+        # Unlisted public host is still rejected.
+        conn.request("GET", "/share", headers={"Host": "other.example.com"})
+        resp = conn.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 403)
+
+    def test_worker_settings_opt_in_ocr_and_summary(self):
+        from gijiroku.server_jobs import _build_worker_settings
+
+        original = {
+            "postprocess_backend": "haas_ja",
+            "ocr_enabled": True,
+            "ocr_backend": "windows",
+            "ocr_lang": "ja",
+            "summary_provider": "ollama",
+            "summary_model": "qwen3",
+            "ollama_url": "http://localhost:11434",
+        }
+        default_cfg = _build_worker_settings(original)
+        self.assertFalse(default_cfg["ocr_enabled"])
+        self.assertEqual(default_cfg["summary_provider"], "none")
+
+        full_cfg = _build_worker_settings(original, allow_ocr=True, allow_summary=True)
+        self.assertTrue(full_cfg["ocr_enabled"])
+        self.assertEqual(full_cfg["ocr_backend"], "windows")
+        self.assertEqual(full_cfg["summary_provider"], "ollama")
+        self.assertEqual(full_cfg["summary_model"], "qwen3")
+
 
 if __name__ == "__main__":
     unittest.main()

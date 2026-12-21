@@ -237,7 +237,8 @@ def _stop_worker(worker):
 
 
 class JobStore:
-    def __init__(self, root, backend=None, reports_dir=None):
+    def __init__(self, root, backend=None, reports_dir=None, *,
+                 allow_ocr=False, allow_summary=False):
         if backend not in (None, "whisper", "fast_ja_en", "haas_ja"):
             raise ValueError("サーバーの文字起こし方式が正しくありません")
         self.root = Path(root).resolve()
@@ -246,6 +247,8 @@ class JobStore:
         self.results = Path(reports_dir).absolute() if reports_dir else self.default_results
         self.work = self.root / "work"
         self.backend = backend
+        self.allow_ocr = bool(allow_ocr)
+        self.allow_summary = bool(allow_summary)
         self._stop = threading.Event()
         self._activity = threading.Event()
         self._commit_lock = threading.Lock()
@@ -419,7 +422,11 @@ class JobStore:
             shutil.copytree(source, staging)
             args = [sys.executable, "-u", "-m", "gijiroku.server_jobs", str(staging)]
             if self.backend:
-                args.append(self.backend)
+                args.extend(["--backend", self.backend])
+            if self.allow_ocr:
+                args.append("--allow-ocr")
+            if self.allow_summary:
+                args.append("--allow-summary")
             on_windows = os.name == "nt"
             with subprocess.Popen(args, cwd=SRC_DIR, stdin=subprocess.DEVNULL,
                                   start_new_session=not on_windows,
@@ -473,18 +480,42 @@ class JobStore:
                 self._owner.close()
 
 
-def _process_folder(folder, backend=None):
+def _build_worker_settings(original, *, allow_ocr=False, allow_summary=False):
+    server_keys = ("postprocess_backend", "whisper_model", "whisper_device",
+                   "whisper_compute", "fast_asr_threads")
+    config = {key: original[key] for key in server_keys if key in original}
+    config.update(ocr_enabled=False, summary_provider="none", export_html=True,
+                  export_docx=False, html_embed_audio=False, html_embed_images=False)
+    if allow_ocr:
+        config["ocr_enabled"] = True
+        for key in ("ocr_backend", "ocr_lang"):
+            if key in original:
+                config[key] = original[key]
+    if allow_summary:
+        for key in ("summary_provider", "summary_model", "ollama_url",
+                    "summary_chunk_chars", "anthropic_api_key"):
+            if key in original:
+                config[key] = original[key]
+    return config
+
+
+def _process_folder(folder, backend=None, *, allow_ocr=False, allow_summary=False):
     from .postprocess.pipeline import post_process_folder
     from .settings import load_app_settings, override_app_settings
 
-    original = load_app_settings()
-    server_keys = ("postprocess_backend", "whisper_model", "whisper_device", "whisper_compute", "fast_asr_threads")
-    config = {key: original[key] for key in server_keys if key in original}
-    config.update(summary_provider="none", export_html=True, export_docx=False,
-                  html_embed_audio=False, html_embed_images=False)
+    config = _build_worker_settings(
+        load_app_settings(), allow_ocr=allow_ocr, allow_summary=allow_summary)
     with override_app_settings(config):
         post_process_folder(folder, backend=backend, fixed_report_name=True)
 
 
 if __name__ == "__main__":
-    _process_folder(*sys.argv[1:])
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("folder")
+    parser.add_argument("--backend", default=None)
+    parser.add_argument("--allow-ocr", action="store_true")
+    parser.add_argument("--allow-summary", action="store_true")
+    ns = parser.parse_args()
+    _process_folder(ns.folder, backend=ns.backend,
+                    allow_ocr=ns.allow_ocr, allow_summary=ns.allow_summary)

@@ -139,13 +139,18 @@ class _Handler(BaseHTTPRequestHandler):
     def _redirect(self, path):
         self._send(HTTPStatus.SEE_OTHER, "text/plain; charset=utf-8", headers=(("Location", path),))
 
-    def _path(self):
+    def _allowed_hosts(self):
         port = self.server.server_port
         hosts = {f"{HOST}:{port}", f"localhost:{port}"}
         if port == 80:
             hosts.update((HOST, "localhost"))
-        if self.headers.get("Host") not in hosts:
-            self._json(HTTPStatus.FORBIDDEN, {"error": "ループバックから接続してください。"})
+        for extra in getattr(self.server, "public_hosts", ()):
+            hosts.add(extra)
+        return hosts
+
+    def _path(self):
+        if self.headers.get("Host") not in self._allowed_hosts():
+            self._json(HTTPStatus.FORBIDDEN, {"error": "許可されたホストから接続してください。"})
             return None
         return self.path.partition("?")[0]
 
@@ -189,7 +194,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.NOT_FOUND, {"error": "URLが見つかりません。"})
             return
         origin = self.headers.get("Origin")
-        if origin is not None and origin != f"http://{self.headers['Host']}":
+        host = self.headers["Host"]
+        allowed_origins = {f"http://{host}"}
+        if host in getattr(self.server, "public_hosts", ()) or getattr(self.server, "secure_cookies", False):
+            allowed_origins.add(f"https://{host}")
+        if origin is not None and origin not in allowed_origins:
             self._json(HTTPStatus.FORBIDDEN, {"error": "共有ページから開いてください。"})
             return
         if self.headers.get_content_type() != "application/json":
@@ -209,6 +218,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.UNAUTHORIZED, {"error": "共有リンクを確認してください。"})
             return
         cookie = f"gijiroku_view={self.server.view_session}; Path=/meetings/; HttpOnly; SameSite=Lax"
+        if getattr(self.server, "secure_cookies", False):
+            cookie += "; Secure"
         self._send(HTTPStatus.NO_CONTENT, "text/plain; charset=utf-8", headers=(("Set-Cookie", cookie),))
 
     def do_PUT(self):
@@ -339,13 +350,18 @@ class _Handler(BaseHTTPRequestHandler):
         return True
 
 
-def serve(data_dir, port, upload_token, view_token, backend=None, reports_dir=None):
-    """Serve recordings on IPv4 loopback until interrupted."""
+def serve(data_dir, port, upload_token, view_token, backend=None, reports_dir=None,
+          *, public_hosts=None, secure_cookies=False, allow_ocr=False, allow_summary=False):
+    """Serve recordings on IPv4 loopback (optionally behind an HTTPS reverse proxy)."""
     if not all(isinstance(token, str) and TOKEN_PATTERN.fullmatch(token)
                for token in (upload_token, view_token)):
         raise ValueError("送信・閲覧トークンには英数字、ハイフン、アンダースコアを使用してください。")
     if _matches_token(upload_token, view_token):
         raise ValueError("送信トークンと閲覧トークンには別々の値を設定してください。")
+    cleaned_hosts = tuple(h.strip() for h in (public_hosts or ()) if h and h.strip())
+    for host in cleaned_hosts:
+        if any(c.isspace() or c in "/\\?#" for c in host):
+            raise ValueError(f"公開ホスト名の形式が正しくありません: {host}")
     root = Path(data_dir).resolve()
     jobs = None
     try:
@@ -355,8 +371,14 @@ def serve(data_dir, port, upload_token, view_token, backend=None, reports_dir=No
             server.upload_token = upload_token
             server.view_token = view_token
             server.view_session = secrets.token_urlsafe(32)
-            jobs = server.jobs = JobStore(root, backend=backend, reports_dir=reports_dir)
-            print(f"ローカルテストサーバー http://{HOST}:{server.server_port}/share", flush=True)
+            server.public_hosts = cleaned_hosts
+            server.secure_cookies = bool(secure_cookies or cleaned_hosts)
+            jobs = server.jobs = JobStore(
+                root, backend=backend, reports_dir=reports_dir,
+                allow_ocr=allow_ocr, allow_summary=allow_summary)
+            print(f"ローカルサーバー http://{HOST}:{server.server_port}/share", flush=True)
+            if cleaned_hosts:
+                print(f"許可公開ホスト {', '.join(cleaned_hosts)} (Secure Cookie有効)", flush=True)
             print(f"議事録の保存先 {jobs.results}", flush=True)
             server.serve_forever()
     except KeyboardInterrupt:

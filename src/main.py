@@ -23,10 +23,19 @@ if __name__ == "__main__":
         help="完成した議事録の保存先（既定は --server-data 配下の results）")
     parser.add_argument("--port", type=int, default=8443,
         help="サーバーの待受ポート（既定: 8443）")
+    parser.add_argument("--server-public-host", action="append", default=[], metavar="HOST",
+        help="リバースプロキシ経由で許可する公開Hostヘッダ（複数指定可。指定時はSecure Cookie有効）")
+    parser.add_argument("--server-secure-cookie", action="store_true",
+        help="閲覧用CookieにSecure属性を付与する")
+    parser.add_argument("--server-ocr", action="store_true",
+        help="サーバー後処理でスライドOCRを有効にする")
+    parser.add_argument("--server-summary", action="store_true",
+        help="サーバー後処理でsettings.jsonのAI要約設定を使用する")
     args = parser.parse_args()
 
-    if args.server_reports and not args.server:
-        parser.error("--server-reports は --server と同時に指定してください")
+    if (args.server_reports or args.server_public_host or args.server_secure_cookie
+            or args.server_ocr or args.server_summary) and not args.server:
+        parser.error("--server-* オプションは --server と同時に指定してください")
 
     if args.server:
         if args.import_video or args.post_process or args.video_snapshots:
@@ -43,7 +52,10 @@ if __name__ == "__main__":
 
         try:
             serve(args.server_data, args.port, upload_token, view_token,
-                  backend=args.postprocess_backend, reports_dir=args.server_reports)
+                  backend=args.postprocess_backend, reports_dir=args.server_reports,
+                  public_hosts=args.server_public_host,
+                  secure_cookies=args.server_secure_cookie,
+                  allow_ocr=args.server_ocr, allow_summary=args.server_summary)
         except KeyboardInterrupt:
             pass
         except (OSError, ValueError, RuntimeError) as exc:

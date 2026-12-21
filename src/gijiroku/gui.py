@@ -13,6 +13,7 @@ import threading
 import traceback
 import subprocess
 import html
+import webbrowser
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext, filedialog
 
@@ -1241,7 +1242,7 @@ class MeetingRecorderGUI:
         result_queue = queue.SimpleQueue()
         threading.Thread(target=self._server_request_worker, args=(folder, url, token, result_queue),
                          daemon=True).start()
-        self.root.after(100, self._check_server_request, result_queue)
+        self.root.after(100, self._check_server_request, result_queue, url)
 
     @staticmethod
     def _server_request_worker(folder, url, token, result_queue):
@@ -1254,16 +1255,16 @@ class MeetingRecorderGUI:
         except Exception:
             result_queue.put(("error", "録音の送信処理でエラーが発生しました。"))
 
-    def _check_server_request(self, result_queue):
+    def _check_server_request(self, result_queue, server_url=""):
         try:
             phase, result = result_queue.get_nowait()
         except queue.Empty:
-            self.root.after(100, self._check_server_request, result_queue)
+            self.root.after(100, self._check_server_request, result_queue, server_url)
             return
         if phase == "uploading":
             self.btn_postprocess.config(text="送信中...")
             self.label_progress.config(text="録音を準備・送信中...")
-            self.root.after(100, self._check_server_request, result_queue)
+            self.root.after(100, self._check_server_request, result_queue, server_url)
             return
         self._post_running = False
         self._finish_postprocess_ui("成功" if phase == "done" else "失敗")
@@ -1279,7 +1280,15 @@ class MeetingRecorderGUI:
         }[result["state"]]
         self.label_progress.config(text=status)
         self._log(f"[サーバー] {status}")
-        if result["state"] == "failed":
+        if result["state"] == "completed" and server_url:
+            report_url = f"{server_url}/meetings/{result['id']}/meeting_report.html"
+            if messagebox.askyesno(
+                "サーバー後処理完了",
+                f"{status}\n\nブラウザで議事録を開きますか？\n（未ログイン時は共有リンク画面へ移動します）",
+                parent=self.root,
+            ):
+                webbrowser.open(report_url)
+        elif result["state"] == "failed":
             detail = str(result.get("error") or "")[:300]
             messagebox.showwarning("サーバー後処理", f"{status}\n\n{detail}" if detail else status,
                                    parent=self.root)
@@ -1950,10 +1959,19 @@ class MeetingRecorderGUI:
                 self._browser_recording_action.config(text=self._recording_action_text(in_list=True))
             dlg.destroy()
 
+        def _open_server_meetings():
+            try:
+                url = normalize_server_url(server_url.get().strip())
+            except ServerClientError as exc:
+                messagebox.showerror("サーバー接続設定", str(exc), parent=dlg)
+                return
+            webbrowser.open(f"{url}/meetings/")
+
         actions = ttk.Frame(frame)
-        actions.grid(row=5, column=0, columnspan=2, sticky="e", pady=(4, 0))
-        ttk.Button(actions, text="キャンセル", command=dlg.destroy).pack(side="left", padx=(0, 6))
-        ttk.Button(actions, text="保存", command=_apply).pack(side="left")
+        actions.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        ttk.Button(actions, text="🌐 議事録一覧を開く", command=_open_server_meetings).pack(side="left")
+        ttk.Button(actions, text="保存", command=_apply).pack(side="right")
+        ttk.Button(actions, text="キャンセル", command=dlg.destroy).pack(side="right", padx=(0, 6))
 
     def _open_settings_dialog(self):
         dlg = tk.Toplevel(self.root)
