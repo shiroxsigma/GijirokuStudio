@@ -91,6 +91,8 @@ def main():
     if args._convert is not None:
         download_and_convert(*args._convert)
         return
+    from gijiroku.network import apply_saved_network_settings
+    apply_saved_network_settings()
     tag = plamo_ollama_tag(args.model)
     if tag:
         try:

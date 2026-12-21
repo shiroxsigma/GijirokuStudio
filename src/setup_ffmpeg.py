@@ -8,6 +8,7 @@ import tempfile
 import urllib.request
 import zipfile
 
+from gijiroku.network import apply_saved_network_settings
 from gijiroku.paths import FFMPEG_PATH
 
 
@@ -24,6 +25,7 @@ def check_executable(path):
 
 
 def install():
+    apply_saved_network_settings()
     target = Path(FFMPEG_PATH)
     if target.is_file():
         try:

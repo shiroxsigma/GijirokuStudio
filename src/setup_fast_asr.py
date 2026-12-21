@@ -1,5 +1,6 @@
 """Install the optional CPU-only Japanese/English ASR assets."""
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -7,6 +8,7 @@ import tempfile
 import urllib.request
 
 from gijiroku.asr.fast import LID_DIR, PARAKEET_DIR, REAZON_DIR
+from gijiroku.network import apply_saved_network_settings
 from gijiroku.paths import MODELS_DIR
 
 TAG = "asr-models"
@@ -18,7 +20,8 @@ def download(url, path, label):
         print(f"{label}: 導入済み")
         return
     print(f"{label} をダウンロード中...")
-    urllib.request.urlretrieve(url, path)
+    with urllib.request.urlopen(url, timeout=180) as response, open(path, "wb") as out:
+        shutil.copyfileobj(response, out)
 
 
 def download_archive(dirname, label):
@@ -35,6 +38,7 @@ def download_archive(dirname, label):
 
 
 def main():
+    apply_saved_network_settings()
     subprocess.check_call([sys.executable, "-m", "pip", "install", "sherpa-onnx==1.13.6"])
     os.makedirs(MODELS_DIR, exist_ok=True)
     download_archive(REAZON_DIR, "ReazonSpeech日本語 INT8")

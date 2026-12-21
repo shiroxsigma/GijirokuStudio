@@ -35,6 +35,12 @@ from .asr.backlog import AudioBacklogQueue
 from .asr.realtime import PartialLeakageGuard, remove_cross_role_duplicates
 from .asr.whisper import load_whisper_model
 from .settings import load_glossary
+from .network import (
+    NETWORK_MODES, NetworkConfigError, apply_network_settings,
+    default_network_settings, normalize_network_settings,
+    serialize_network_settings, test_network_connectivity,
+    validate_network_settings,
+)
 from .server_client import (ServerClientError, normalize_server_url, submit_recording,
                             validate_upload_token)
 from .window_preview import WindowPreview, pick_window
@@ -377,6 +383,7 @@ class MeetingRecorderGUI:
         self.SERVER_LINK_ENABLED = False
         self.SERVER_URL = "http://127.0.0.1:8443"
         self.SERVER_UPLOAD_TOKEN = ""
+        self.NETWORK_SETTINGS = default_network_settings()
 
         self._enumerate_audio_devices()
         self._load_settings()
@@ -432,8 +439,15 @@ class MeetingRecorderGUI:
                 self.SUMMARY_MODEL = str(s.get("summary_model", self.SUMMARY_MODEL))
                 self.SERVER_LINK_ENABLED = bool(s.get("server_link_enabled", self.SERVER_LINK_ENABLED))
                 self.SERVER_URL = str(s.get("server_url", self.SERVER_URL))
+                if isinstance(s.get("network"), dict):
+                    self.NETWORK_SETTINGS = normalize_network_settings(s.get("network"))
         except Exception as e:
             print(f"[設定読み込み警告] {e}")
+        try:
+            self.NETWORK_SETTINGS = apply_network_settings(self.NETWORK_SETTINGS)
+        except NetworkConfigError as e:
+            print(f"[通信設定読み込み警告] {e}")
+            self.NETWORK_SETTINGS = apply_network_settings(default_network_settings())
 
     def _save_settings(self):
         try:
@@ -471,6 +485,8 @@ class MeetingRecorderGUI:
                 "server_link_enabled": self.SERVER_LINK_ENABLED,
                 "server_url": self.SERVER_URL,
             })
+            if getattr(self, "NETWORK_SETTINGS", None) is not None:
+                existing["network"] = serialize_network_settings(self.NETWORK_SETTINGS)
             with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
                 json.dump(existing, f, indent=2, ensure_ascii=False)
             return True
@@ -486,6 +502,7 @@ class MeetingRecorderGUI:
         menu_settings = tk.Menu(menubar, tearoff=0)
         menu_settings.add_command(label="設定を開く...", command=self._open_settings_dialog)
         menu_settings.add_command(label="動作モード・サーバー接続...", command=self._open_server_settings)
+        menu_settings.add_command(label="通信・プロキシ設定...", command=self._open_network_settings)
         menu_settings.add_separator()
         menu_settings.add_command(label="設定をリセット", command=self._reset_settings)
         menubar.add_cascade(label="設定", menu=menu_settings)
@@ -1972,6 +1989,202 @@ class MeetingRecorderGUI:
         ttk.Button(actions, text="🌐 議事録一覧を開く", command=_open_server_meetings).pack(side="left")
         ttk.Button(actions, text="保存", command=_apply).pack(side="right")
         ttk.Button(actions, text="キャンセル", command=dlg.destroy).pack(side="right", padx=(0, 6))
+
+    def _open_network_settings(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("GijirokuStudio - 通信・プロキシ設定")
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        frame = ttk.Frame(dlg, padding=16)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+
+        current = normalize_network_settings(getattr(self, "NETWORK_SETTINGS", None))
+        ttk.Label(
+            frame,
+            text="このアプリおよび導入スクリプト内の通信に適用します。PC全体の設定は変更しません。",
+            foreground="#6b7280",
+            wraplength=460,
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        ttk.Label(frame, text="通信方式:").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=4)
+        mode_labels = [label for label, _ in NETWORK_MODES]
+        mode_idx = next((i for i, (_, v) in enumerate(NETWORK_MODES) if v == current["mode"]), 0)
+        combo_mode = ttk.Combobox(frame, width=36, state="readonly", values=mode_labels)
+        combo_mode.grid(row=1, column=1, sticky="ew", pady=4)
+        combo_mode.current(mode_idx)
+
+        ttk.Label(frame, text="プロキシURL:").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=4)
+        var_url = tk.StringVar(value=current["url"])
+        entry_url = ttk.Entry(frame, textvariable=var_url, width=42)
+        entry_url.grid(row=2, column=1, sticky="ew", pady=4)
+        ttk.Label(
+            frame,
+            text="※ 例: http://proxy.example:8080（認証情報は下の欄に分けて入力）",
+            font=("BIZ UDゴシック", 8),
+            foreground="#6b7280",
+        ).grid(row=3, column=1, sticky="w", pady=(0, 4))
+
+        ttk.Label(frame, text="ユーザー名（任意）:").grid(row=4, column=0, sticky="w", padx=(0, 10), pady=4)
+        var_user = tk.StringVar(value=current["username"])
+        entry_user = ttk.Entry(frame, textvariable=var_user, width=42)
+        entry_user.grid(row=4, column=1, sticky="ew", pady=4)
+
+        ttk.Label(frame, text="パスワード（任意）:").grid(row=5, column=0, sticky="w", padx=(0, 10), pady=4)
+        var_pass = tk.StringVar(value=current["password"])
+        entry_pass = ttk.Entry(frame, textvariable=var_pass, show="*", width=42)
+        entry_pass.grid(row=5, column=1, sticky="ew", pady=4)
+
+        var_remember = tk.BooleanVar(value=bool(current["remember_credentials"]))
+        chk_remember = ttk.Checkbutton(
+            frame,
+            text="認証情報をこのWindowsユーザー用に暗号化して保存",
+            variable=var_remember,
+        )
+        chk_remember.grid(row=6, column=1, sticky="w", pady=(2, 8))
+
+        ttk.Label(frame, text="プロキシを使わない宛先:").grid(row=7, column=0, sticky="w", padx=(0, 10), pady=4)
+        var_noproxy = tk.StringVar(value=current["no_proxy"])
+        entry_noproxy = ttk.Entry(frame, textvariable=var_noproxy, width=42)
+        entry_noproxy.grid(row=7, column=1, sticky="ew", pady=4)
+        ttk.Label(
+            frame,
+            text="※ カンマ区切り（localhost / 127.0.0.1 / ::1 は常に直結）",
+            font=("BIZ UDゴシック", 8),
+            foreground="#6b7280",
+        ).grid(row=8, column=1, sticky="w", pady=(0, 6))
+
+        ttk.Label(frame, text="社内CA証明書 (PEM・任意):").grid(row=9, column=0, sticky="w", padx=(0, 10), pady=4)
+        ca_row = ttk.Frame(frame)
+        ca_row.grid(row=9, column=1, sticky="ew", pady=4)
+        ca_row.columnconfigure(0, weight=1)
+        var_ca = tk.StringVar(value=current["ca_file"])
+        entry_ca = ttk.Entry(ca_row, textvariable=var_ca)
+        entry_ca.grid(row=0, column=0, sticky="ew")
+
+        def _browse_ca():
+            path = filedialog.askopenfilename(
+                title="社内CA証明書（PEM）を選択",
+                filetypes=[("CA証明書", "*.pem *.crt"), ("すべてのファイル", "*.*")],
+                parent=dlg,
+            )
+            if path:
+                var_ca.set(path)
+
+        btn_ca = ttk.Button(ca_row, text="参照...", command=_browse_ca, width=8)
+        btn_ca.grid(row=0, column=1, padx=(6, 0))
+        ttk.Label(
+            frame,
+            text="※ TLS証明書検証を有効にしたまま、API・サーバー連携・モデル取得に使用します。",
+            font=("BIZ UDゴシック", 8),
+            foreground="#6b7280",
+        ).grid(row=10, column=1, sticky="w", pady=(0, 8))
+
+        lbl_test = ttk.Label(frame, text="", foreground="#374151", wraplength=460, justify="left")
+        lbl_test.grid(row=11, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        manual_widgets = (entry_url, entry_user, entry_pass, chk_remember)
+        testing = {"busy": False}
+
+        def _update_fields(*_):
+            is_manual = NETWORK_MODES[combo_mode.current()][1] == "manual"
+            state = "normal" if (is_manual and not testing["busy"]) else "disabled"
+            for widget in manual_widgets:
+                widget.config(state=state)
+
+        combo_mode.bind("<<ComboboxSelected>>", _update_fields)
+
+        def _read_form():
+            return validate_network_settings({
+                "mode": NETWORK_MODES[combo_mode.current()][1],
+                "url": var_url.get().strip(),
+                "username": var_user.get(),
+                "password": var_pass.get(),
+                "remember_credentials": var_remember.get(),
+                "no_proxy": var_noproxy.get().strip(),
+                "ca_file": var_ca.get().strip(),
+            })
+
+        def _set_busy(busy):
+            testing["busy"] = busy
+            st = "disabled" if busy else "normal"
+            combo_mode.config(state="disabled" if busy else "readonly")
+            for w in (entry_noproxy, entry_ca, btn_ca, btn_test, btn_save):
+                w.config(state=st)
+            _update_fields()
+
+        def _run_test():
+            try:
+                cfg = _read_form()
+            except NetworkConfigError as exc:
+                messagebox.showerror("通信・プロキシ設定", str(exc), parent=dlg)
+                return
+            _set_busy(True)
+            lbl_test.config(text="接続テストを実行中...", foreground="#2563eb")
+            result_q = queue.SimpleQueue()
+
+            def _worker():
+                try:
+                    results = test_network_connectivity(cfg)
+                    result_q.put(("ok", results))
+                except Exception as exc:
+                    result_q.put(("err", str(exc)))
+
+            def _poll():
+                if not dlg.winfo_exists():
+                    return
+                try:
+                    kind, payload = result_q.get_nowait()
+                except queue.Empty:
+                    dlg.after(100, _poll)
+                    return
+                _set_busy(False)
+                if kind == "err":
+                    lbl_test.config(text=f"テストエラー: {payload}", foreground="#dc2626")
+                    return
+                all_ok = all(ok for _, _, ok, _ in payload)
+                lines = [f"{'✓' if ok else '✖'} {name}: {detail}" for name, _, ok, detail in payload]
+                lbl_test.config(
+                    text="\n".join(lines),
+                    foreground="#059669" if all_ok else "#dc2626",
+                )
+
+            threading.Thread(target=_worker, daemon=True).start()
+            dlg.after(100, _poll)
+
+        def _apply():
+            try:
+                cfg = _read_form()
+            except NetworkConfigError as exc:
+                messagebox.showerror("通信・プロキシ設定", str(exc), parent=dlg)
+                return
+            previous = self.NETWORK_SETTINGS
+            try:
+                applied = apply_network_settings(cfg)
+            except NetworkConfigError as exc:
+                messagebox.showerror("通信・プロキシ設定", str(exc), parent=dlg)
+                return
+            self.NETWORK_SETTINGS = applied
+            if not self._save_settings():
+                self.NETWORK_SETTINGS = previous
+                apply_network_settings(previous)
+                messagebox.showerror("設定の保存", "通信設定を保存できませんでした。", parent=dlg)
+                return
+            mode_label = dict((v, k) for k, v in NETWORK_MODES).get(applied["mode"], applied["mode"])
+            self._log(f"通信設定を更新しました: {mode_label}")
+            dlg.destroy()
+
+        actions = ttk.Frame(frame)
+        actions.grid(row=12, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        btn_test = ttk.Button(actions, text="接続テスト", command=_run_test)
+        btn_test.pack(side="left")
+        btn_save = ttk.Button(actions, text="保存", command=_apply)
+        btn_save.pack(side="right")
+        ttk.Button(actions, text="キャンセル", command=dlg.destroy).pack(side="right", padx=(0, 6))
+
+        _update_fields()
 
     def _open_settings_dialog(self):
         dlg = tk.Toplevel(self.root)

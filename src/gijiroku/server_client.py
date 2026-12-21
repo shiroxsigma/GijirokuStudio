@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import uuid
 import zipfile
 
+from .network import open_http_connection
 from .paths import ROLE_TRACK_SELF, ROLE_TRACK_OTHER
 from .postprocess.data import _read_metadata
 
@@ -113,17 +114,16 @@ def _write_recording_zip(folder, files, destination):
 
 
 def _request(url, token, recording_id, method, body=None):
-    parts = urlsplit(url)
-    connection_class = (http.client.HTTPSConnection if parts.scheme == "https"
-                        else http.client.HTTPConnection)
     timeout = _UPLOAD_TIMEOUT if body is not None else _STATUS_TIMEOUT
-    connection = connection_class(parts.hostname, parts.port, timeout=timeout)
-    headers = {"Authorization": f"Bearer {token}"}
+    connection, target_prefix, extra_headers = open_http_connection(url, timeout=timeout)
+    headers = {"Authorization": f"Bearer {token}", **extra_headers}
     if body is not None:
         headers.update({"Content-Type": "application/zip",
                         "Content-Length": str(os.fstat(body.fileno()).st_size)})
     try:
-        connection.request(method, f"/api/v1/recordings/{recording_id}", body=body, headers=headers)
+        connection.request(
+            method, f"{target_prefix}/api/v1/recordings/{recording_id}",
+            body=body, headers=headers)
         with connection.getresponse() as response:
             if method == "GET" and response.status == 404:
                 return None

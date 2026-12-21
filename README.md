@@ -356,6 +356,7 @@ pipenv run python src/main.py --import-video "D:\Videos\meeting.mp4" --video-sna
 | `haas_refine` | `false` | リアルタイム高速版で、日本語の確定後清書に Haas を使う |
 | `server_link_enabled` | `false` | GUI の後処理ボタンをサーバー送信モードに切り替える |
 | `server_url` | `http://127.0.0.1:8443` | サーバー連携時の送信先アドレス |
+| `network` | `mode="inherit"` | 通信・プロキシ設定（メニュー **設定 → 通信・プロキシ設定...** から設定。`inherit` / `direct` / `manual`・認証情報の Windows DPAPI 暗号化保存・`no_proxy`・社内CA証明書 PEM・接続テストに対応） |
 | `echo_delay_ms` | `0` | AECへ渡す再生→マイクの遅延ヒント（`0`は自動推定） |
 | `marker_hotkey` | `ctrl+shift+m` | マーカーのグローバルホットキー |
 | `summary_provider` | `none` | `none` / `ollama` / `claude` |

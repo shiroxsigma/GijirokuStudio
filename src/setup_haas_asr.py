@@ -277,7 +277,10 @@ def main():
         return
 
     from gijiroku.asr.haas import HAAS_FILES, haas_model_dir, HaasJapaneseASR
+    from gijiroku.network import apply_saved_network_settings
     from gijiroku.paths import MODELS_DIR
+
+    apply_saved_network_settings()
 
     destination = Path(haas_model_dir(MODELS_DIR))
     manifest = destination / "installation.json"

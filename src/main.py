@@ -37,6 +37,9 @@ if __name__ == "__main__":
             or args.server_ocr or args.server_summary) and not args.server:
         parser.error("--server-* オプションは --server と同時に指定してください")
 
+    from gijiroku.network import apply_saved_network_settings
+    apply_saved_network_settings()
+
     if args.server:
         if args.import_video or args.post_process or args.video_snapshots:
             parser.error("--server は動画取込やローカル後処理と同時に指定できません")
