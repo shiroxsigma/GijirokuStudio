@@ -282,11 +282,14 @@ class _FastPostEngine:
                 raise RuntimeError(
                     "Haas日本語モデルが未導入です。python src/setup_haas_asr.py を実行してください")
             haas_dir = haas_model_dir(MODELS_DIR)
+        haas_mode = cfg.get("haas_mode", "intended")
+        if haas_mode not in ("intended", "verbatim"):
+            haas_mode = "verbatim"
         report(None, "Haas日本語モデルを読み込み中..." if haas else "高速ASRモデルを読み込み中...")
         self.model = FastJapaneseEnglishASR(
             MODELS_DIR,
             threads=cfg.get("fast_asr_threads", 4), replacements=replacements,
-            haas_dir=haas_dir)
+            haas_dir=haas_dir, haas_mode=haas_mode)
         self.name = ("Haas-ja v1.5 4bit (日本語) / Parakeet (英語)" if haas
                      else "高速ASR (ReazonSpeech / Parakeet)")
         self.report = report

@@ -87,8 +87,9 @@ Pipenvでの `.venv` の作成、`Pipfile.lock` の `default`・`local` に固�
 
 - **後処理**: 設定の「後処理ASR」で「高精度 日本語（Haas）/英語（Parakeet）」を選択（CLIは `--postprocess-backend haas_ja`）。
   日本語は Haas、英語は Parakeet で認識します。
-- **リアルタイム（直接 Haas）**: 設定の「リアルタイムASR」で「高精度 日本語（Haas）/英語（Parakeet）」を選択。
-  日本語の途中字幕（1.5秒間隔・直近5秒窓）と確定字幕の両方を Haas で直接認識します（英語は Parakeet）。
+- **リアルタイム（直接 Haas・確定のみ高精度）**: 設定の「リアルタイムASR」で「高精度 日本語（Haas・確定のみ）/英語（Parakeet）」を選択。
+  途中字幕を省いて CPU を確定認識に集中させ、長めの文脈区間（無音 0.7秒・最大 20秒）＋前後マージン付きで高精度に日本語の確定字幕を表示します（英語は Parakeet）。
+  「Haas認識スタイル」で **整文（フィラー除去・読みやすい）**（既定）と **逐語** を切り替えられます。
 - **リアルタイム（ReazonSpeech + Haas 清書）**: リアルタイムASRは「高速 日本語/英語（ReazonSpeech）」のまま、
   「日本語の清書（確定後の補正）に高精度なHaasを使う」をONにすると、途中字幕・最初の確定字幕は
   高速な ReazonSpeech、発話の切れ目の清書だけを Haas で置き換えます。
@@ -354,6 +355,7 @@ pipenv run python src/main.py --import-video "D:\Videos\meeting.mp4" --video-sna
 | `postprocess_backend` | `whisper` | 後処理の文字起こし方式。`fast_ja_en`・`haas_ja` は日本語・英語のみ |
 | `fast_asr_threads` | `4` | 高速な日英文字起こしに使うCPUスレッド数 |
 | `haas_refine` | `false` | リアルタイム高速版で、日本語の確定後清書に Haas を使う |
+| `haas_mode` | `intended` | Haas の認識スタイル。`intended`（フィラー除去・整文）/ `verbatim`（逐語） |
 | `server_link_enabled` | `false` | GUI の後処理ボタンをサーバー送信モードに切り替える |
 | `server_url` | `http://127.0.0.1:8443` | サーバー連携時の送信先アドレス |
 | `network` | `mode="inherit"` | 通信・プロキシ設定（メニュー **設定 → 通信・プロキシ設定...** から設定。`inherit` / `direct` / `manual`・認証情報の Windows DPAPI 暗号化保存・`no_proxy`・社内CA証明書 PEM・接続テストに対応） |

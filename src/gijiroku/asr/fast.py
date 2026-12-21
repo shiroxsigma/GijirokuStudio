@@ -43,11 +43,14 @@ class FastJapaneseEnglishASR:
     refine_max = 25.0
     haas = None
     haas_live = False
+    haas_pad_before = 0.25
+    haas_pad_after = 0.15
 
     def __init__(self, models_dir: str, threads: int = 4,
                  min_silence: float = 0.35, max_speech: float = 12.0,
                  hotwords_file: str = "", replacements: dict | None = None,
-                 haas_dir: str = "", haas_live: bool = False):
+                 haas_dir: str = "", haas_live: bool = False,
+                 haas_mode: str = "verbatim"):
         if haas_live and not haas_dir:
             raise ValueError("haas_live には haas_dir が必要です")
         try:
@@ -59,16 +62,19 @@ class FastJapaneseEnglishASR:
         self.threads = max(1, int(threads))
         self.hotwords_file = hotwords_file
         self.replacements = replacements or {}
-        self.reazon = self._build_reazon()
+        self.haas_live = bool(haas_live)
+        self.reazon = None if self.haas_live else self._build_reazon()
         self.parakeet = self._build_parakeet()
         self.lid = self._build_lid()
-        from .punct import JapanesePunctuator
-        self.punctuator = JapanesePunctuator(
-            os.path.join(models_dir, "mojicast-punct-onnx"), self.threads)
-        self.haas_live = bool(haas_live)
+        if self.haas_live:
+            self.punctuator = None
+        else:
+            from .punct import JapanesePunctuator
+            self.punctuator = JapanesePunctuator(
+                os.path.join(models_dir, "mojicast-punct-onnx"), self.threads)
         if haas_dir:
             from .haas import HaasJapaneseASR
-            self.haas = HaasJapaneseASR(haas_dir, threads=self.threads)
+            self.haas = HaasJapaneseASR(haas_dir, threads=self.threads, mode=haas_mode)
 
         self._min_silence = min_silence
         self._max_speech = max_speech
@@ -76,7 +82,8 @@ class FastJapaneseEnglishASR:
 
         silence = np.zeros(self.sample_rate, dtype=np.float32)
         self._identify(silence)
-        self._decode(self.reazon, silence, "ja", punctuate=False)
+        if self.reazon is not None:
+            self._decode(self.reazon, silence, "ja", punctuate=False)
         self._decode(self.parakeet, silence, "en", punctuate=False)
         if self.haas_live and self.haas is not None:
             self.haas.transcribe(silence)
@@ -108,6 +115,7 @@ class FastJapaneseEnglishASR:
         self.partials_enabled = True
         self.haas_only_ja = False
         self.defer_refinement = False
+        self._last_final_end = 0
         self._last_refined_end = 0
         self._deferred_audio = None
         self._deferred_groups = []
@@ -344,6 +352,19 @@ class FastJapaneseEnglishASR:
             self._deferred_audio.close()
             self._deferred_audio = None
 
+    def _padded_utterance(self, samples, start, end):
+        """Extend a VAD span slightly using history so Haas does not clip edges."""
+        if not len(self._history):
+            return samples
+        pad_before = int(self.haas_pad_before * self.sample_rate)
+        pad_after = int(self.haas_pad_after * self.sample_rate)
+        lo = max(self._last_final_end, start - pad_before)
+        hi = min(self._history_offset + len(self._history), end + pad_after)
+        if lo < self._history_offset or hi <= lo:
+            return samples
+        sliced = self._history_slice(lo, hi)
+        return sliced if len(sliced) >= len(samples) else samples
+
     def _drain(self, lang_hint=None):
         out = []
         while not self.vad.empty():
@@ -361,11 +382,15 @@ class FastJapaneseEnglishASR:
                 if lang == "ja":
                     self._group.append((start, end, "ja", ""))
                     self._last_lang = "ja"
+                    self._last_final_end = max(self._last_final_end, end)
                     self._early_lang = None
                     self._partial_prev = ""
                     self._partial_stable = ""
                     continue
-            text = self._decode_lang(samples, lang)
+            decode_samples = (self._padded_utterance(samples, start, end)
+                              if (lang == "ja" and self.haas_live and self.haas is not None)
+                              else samples)
+            text = self._decode_lang(decode_samples, lang)
             # If the decoded script strongly contradicts LID, retry once with
             # the other specialist before displaying anything.
             if text and ((lang == "en" and self._has_kana(text))
@@ -377,17 +402,22 @@ class FastJapaneseEnglishASR:
                         out.extend(self._refine(force=True))
                     self._group.append((start, end, "ja", ""))
                     self._last_lang = "ja"
+                    self._last_final_end = max(self._last_final_end, end)
                     self._early_lang = None
                     self._partial_prev = ""
                     self._partial_stable = ""
                     continue
-                retry = self._decode_lang(samples, other)
+                retry_samples = (self._padded_utterance(samples, start, end)
+                                 if (other == "ja" and self.haas_live and self.haas is not None)
+                                 else samples)
+                retry = self._decode_lang(retry_samples, other)
                 if retry:
                     lang, text = other, retry
             if text:
                 out.append(FastASREvent("final", text, lang, start, end))
                 self._group.append((start, end, lang, text))
                 self._last_lang = lang
+            self._last_final_end = max(self._last_final_end, end)
             self._early_lang = None
             self._partial_prev = ""
             self._partial_stable = ""

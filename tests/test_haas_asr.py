@@ -147,6 +147,67 @@ class HaasRefineTests(unittest.TestCase):
         self.assertEqual(events[0].text, "一つ目と二つ目をまとめた清書。")
         haas.transcribe.assert_called_once()
 
+    def test_haas_live_pads_utterance_edges_without_overlapping_previous_final(self):
+        from types import SimpleNamespace
+        haas = Mock()
+        haas.transcribe.side_effect = ["一発目。", "二発目。"]
+        session = self.make_session(haas)
+        session.haas_live = True
+        session._decode_lang = FastJapaneseEnglishASR._decode_lang.__get__(session)
+        sr = SAMPLE_RATE
+        # 5 seconds of distinct ramp values so we can verify exact slice boundaries.
+        history = np.arange(5 * sr, dtype=np.float32)
+        session._push_history(history)
+
+        class _FakeVad:
+            def __init__(self, segs):
+                self._segs = list(segs)
+
+            def empty(self):
+                return not self._segs
+
+            @property
+            def front(self):
+                return self._segs[0]
+
+            def pop(self):
+                self._segs.pop(0)
+
+        # Utterance 1: 1.0s..2.0s -> padded to 0.75s..2.15s
+        # Utterance 2: 2.1s..3.0s -> before-pad clamped to previous final end (2.0s), after-pad to 3.15s
+        session.vad = _FakeVad([
+            SimpleNamespace(start=1 * sr, samples=history[1 * sr:2 * sr]),
+            SimpleNamespace(start=int(2.1 * sr), samples=history[int(2.1 * sr):3 * sr]),
+        ])
+        events = session._drain(lang_hint="ja")
+        self.assertEqual([e.text for e in events], ["一発目。", "二発目。"])
+        first_audio = haas.transcribe.call_args_list[0].args[0]
+        second_audio = haas.transcribe.call_args_list[1].args[0]
+        self.assertEqual(int(first_audio[0]), int(0.75 * sr))
+        self.assertEqual(int(first_audio[-1]), int(2.15 * sr) - 1)
+        self.assertEqual(int(second_audio[0]), 2 * sr)
+        self.assertEqual(int(second_audio[-1]), int(3.15 * sr) - 1)
+
+    def test_haas_realtime_backend_keeps_partials_disabled_in_both_mode(self):
+        from types import SimpleNamespace
+        from gijiroku.gui import MeetingRecorderGUI
+
+        gui = MeetingRecorderGUI.__new__(MeetingRecorderGUI)
+        gui.root = Mock()
+        gui.REALTIME_BACKEND = "haas_ja"
+        gui.REALTIME_CAPTION_MODE = "both"
+        gui._asr_load_level = 0
+        gui._asr_backlog_check = None
+        session = SimpleNamespace(partials_enabled=True, defer_refinement=False)
+        q = SimpleNamespace(pending_seconds=0.0)
+
+        gui._update_asr_load({"": q}, {"": session})
+        self.assertFalse(session.partials_enabled)
+
+        gui.REALTIME_CAPTION_MODE = "partial_only"
+        gui._update_asr_load({"": q}, {"": session})
+        self.assertTrue(session.partials_enabled)
+
     def test_postprocess_backend_is_registered(self):
         self.assertIn("haas_ja", POSTPROCESS_BACKENDS)
         self.assertIn("haas_ja", FAST_BACKENDS)
@@ -306,6 +367,10 @@ class InstalledHaasModelTests(unittest.TestCase):
 
     def test_very_short_audio_is_accepted(self):
         self.assertIsInstance(self.model.transcribe(np.zeros(100, dtype=np.float32)), str)
+
+    def test_intended_mode_runs_on_installed_model(self):
+        intended = HaasJapaneseASR(haas_model_dir(MODELS_DIR), threads=2, mode="intended")
+        self.assertEqual(intended.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32)), "")
 
 
 if __name__ == "__main__":
