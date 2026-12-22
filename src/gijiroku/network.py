@@ -206,7 +206,7 @@ def validate_network_settings(raw: dict) -> dict:
 
     if cfg["ca_file"]:
         if not os.path.isfile(cfg["ca_file"]):
-            raise NetworkConfigError("社内CA証明書のPEMファイルが見つかりません。")
+            raise NetworkConfigError("カスタムCA証明書のPEMファイルが見つかりません。")
         cfg["ca_file"] = os.path.abspath(cfg["ca_file"])
 
     return cfg

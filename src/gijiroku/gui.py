@@ -2106,7 +2106,7 @@ class MeetingRecorderGUI:
             foreground="#6b7280",
         ).grid(row=10, column=1, sticky="w", pady=(0, 6))
 
-        ttk.Label(frame, text="社内CA証明書 (PEM・任意):").grid(row=11, column=0, sticky="w", padx=(0, 10), pady=4)
+        ttk.Label(frame, text="カスタムCA証明書 (PEM・任意):").grid(row=11, column=0, sticky="w", padx=(0, 10), pady=4)
         ca_row = ttk.Frame(frame)
         ca_row.grid(row=11, column=1, sticky="ew", pady=4)
         ca_row.columnconfigure(0, weight=1)
@@ -2116,7 +2116,7 @@ class MeetingRecorderGUI:
 
         def _browse_ca():
             path = filedialog.askopenfilename(
-                title="社内CA証明書（PEM）を選択",
+                title="カスタムCA証明書（PEM）を選択",
                 filetypes=[("CA証明書", "*.pem *.crt"), ("すべてのファイル", "*.*")],
                 parent=dlg,
             )
