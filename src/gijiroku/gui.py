@@ -38,7 +38,7 @@ from .asr.speech_cpp import HAAS_DEVICES, format_haas_keywords
 from .asr.whisper import load_whisper_model
 from .settings import load_glossary, save_glossary
 from .network import (
-    NETWORK_MODES, NetworkConfigError, apply_network_settings,
+    NETWORK_AUTH_MODES, NETWORK_MODES, NetworkConfigError, apply_network_settings,
     default_network_settings, normalize_network_settings,
     serialize_network_settings, test_network_connectivity,
     validate_network_settings,
@@ -2061,15 +2061,31 @@ class MeetingRecorderGUI:
             foreground="#6b7280",
         ).grid(row=3, column=1, sticky="w", pady=(0, 4))
 
-        ttk.Label(frame, text="ユーザー名（任意）:").grid(row=4, column=0, sticky="w", padx=(0, 10), pady=4)
+        ttk.Label(frame, text="プロキシ認証方式:").grid(row=4, column=0, sticky="w", padx=(0, 10), pady=4)
+        auth_labels = [label for label, _ in NETWORK_AUTH_MODES]
+        auth_idx = next(
+            (i for i, (_, v) in enumerate(NETWORK_AUTH_MODES) if v == current.get("auth_type", "auto")),
+            0,
+        )
+        combo_auth = ttk.Combobox(frame, width=36, state="readonly", values=auth_labels)
+        combo_auth.grid(row=4, column=1, sticky="ew", pady=4)
+        combo_auth.current(auth_idx)
+
+        ttk.Label(frame, text="ユーザー名（任意）:").grid(row=5, column=0, sticky="w", padx=(0, 10), pady=4)
         var_user = tk.StringVar(value=current["username"])
         entry_user = ttk.Entry(frame, textvariable=var_user, width=42)
-        entry_user.grid(row=4, column=1, sticky="ew", pady=4)
+        entry_user.grid(row=5, column=1, sticky="ew", pady=4)
 
-        ttk.Label(frame, text="パスワード（任意）:").grid(row=5, column=0, sticky="w", padx=(0, 10), pady=4)
+        ttk.Label(frame, text="パスワード（任意）:").grid(row=6, column=0, sticky="w", padx=(0, 10), pady=4)
         var_pass = tk.StringVar(value=current["password"])
         entry_pass = ttk.Entry(frame, textvariable=var_pass, show="*", width=42)
-        entry_pass.grid(row=5, column=1, sticky="ew", pady=4)
+        entry_pass.grid(row=6, column=1, sticky="ew", pady=4)
+        ttk.Label(
+            frame,
+            text="※ NTLM / 自動では空欄で現在のWindowsサインイン資格情報を使用（指定時は DOMAIN\\user 可）",
+            font=("BIZ UDゴシック", 8),
+            foreground="#6b7280",
+        ).grid(row=7, column=1, sticky="w", pady=(0, 2))
 
         var_remember = tk.BooleanVar(value=bool(current["remember_credentials"]))
         chk_remember = ttk.Checkbutton(
@@ -2077,22 +2093,22 @@ class MeetingRecorderGUI:
             text="認証情報をこのWindowsユーザー用に暗号化して保存",
             variable=var_remember,
         )
-        chk_remember.grid(row=6, column=1, sticky="w", pady=(2, 8))
+        chk_remember.grid(row=8, column=1, sticky="w", pady=(2, 8))
 
-        ttk.Label(frame, text="プロキシを使わない宛先:").grid(row=7, column=0, sticky="w", padx=(0, 10), pady=4)
+        ttk.Label(frame, text="プロキシを使わない宛先:").grid(row=9, column=0, sticky="w", padx=(0, 10), pady=4)
         var_noproxy = tk.StringVar(value=current["no_proxy"])
         entry_noproxy = ttk.Entry(frame, textvariable=var_noproxy, width=42)
-        entry_noproxy.grid(row=7, column=1, sticky="ew", pady=4)
+        entry_noproxy.grid(row=9, column=1, sticky="ew", pady=4)
         ttk.Label(
             frame,
             text="※ カンマ区切り（localhost / 127.0.0.1 / ::1 は常に直結）",
             font=("BIZ UDゴシック", 8),
             foreground="#6b7280",
-        ).grid(row=8, column=1, sticky="w", pady=(0, 6))
+        ).grid(row=10, column=1, sticky="w", pady=(0, 6))
 
-        ttk.Label(frame, text="社内CA証明書 (PEM・任意):").grid(row=9, column=0, sticky="w", padx=(0, 10), pady=4)
+        ttk.Label(frame, text="社内CA証明書 (PEM・任意):").grid(row=11, column=0, sticky="w", padx=(0, 10), pady=4)
         ca_row = ttk.Frame(frame)
-        ca_row.grid(row=9, column=1, sticky="ew", pady=4)
+        ca_row.grid(row=11, column=1, sticky="ew", pady=4)
         ca_row.columnconfigure(0, weight=1)
         var_ca = tk.StringVar(value=current["ca_file"])
         entry_ca = ttk.Entry(ca_row, textvariable=var_ca)
@@ -2114,25 +2130,29 @@ class MeetingRecorderGUI:
             text="※ TLS証明書検証を有効にしたまま、API・サーバー連携・モデル取得に使用します。",
             font=("BIZ UDゴシック", 8),
             foreground="#6b7280",
-        ).grid(row=10, column=1, sticky="w", pady=(0, 8))
+        ).grid(row=12, column=1, sticky="w", pady=(0, 8))
 
         lbl_test = ttk.Label(frame, text="", foreground="#374151", wraplength=460, justify="left")
-        lbl_test.grid(row=11, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        lbl_test.grid(row=13, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
         manual_widgets = (entry_url, entry_user, entry_pass, chk_remember)
         testing = {"busy": False}
 
         def _update_fields(*_):
-            is_manual = NETWORK_MODES[combo_mode.current()][1] == "manual"
+            mode_val = NETWORK_MODES[combo_mode.current()][1]
+            is_manual = mode_val == "manual"
+            is_direct = mode_val == "direct"
             state = "normal" if (is_manual and not testing["busy"]) else "disabled"
             for widget in manual_widgets:
                 widget.config(state=state)
+            combo_auth.config(state="disabled" if (is_direct or testing["busy"]) else "readonly")
 
         combo_mode.bind("<<ComboboxSelected>>", _update_fields)
 
         def _read_form():
             return validate_network_settings({
                 "mode": NETWORK_MODES[combo_mode.current()][1],
+                "auth_type": NETWORK_AUTH_MODES[combo_auth.current()][1],
                 "url": var_url.get().strip(),
                 "username": var_user.get(),
                 "password": var_pass.get(),
@@ -2211,7 +2231,7 @@ class MeetingRecorderGUI:
             dlg.destroy()
 
         actions = ttk.Frame(frame)
-        actions.grid(row=12, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        actions.grid(row=14, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         btn_test = ttk.Button(actions, text="接続テスト", command=_run_test)
         btn_test.pack(side="left")
         btn_save = ttk.Button(actions, text="保存", command=_apply)
