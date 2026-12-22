@@ -386,6 +386,8 @@ class MeetingRecorderGUI:
         self.SHARE_FOLLOW_ENABLED = True
         self.UI_THEME = "light"
         self.TRANSCRIPT_FONT_SIZE = 10
+        self.DEFAULT_MODE = "light"
+        self.DEFAULT_LANGUAGE = "auto"
         self._palette = get_palette(self.UI_THEME)
         self._transcript_active = False
         self._log_count = 0
@@ -422,6 +424,9 @@ class MeetingRecorderGUI:
         self.create_widgets()
         self._populate_audio_listbox()
         self._update_region_label()
+        self._load_latest_recording_shortcut()
+        if self.DEFAULT_MODE == "full":
+            self.root.after(250, self._maybe_preload_startup)
         self._tick_level_meter()
 
     # --------------------------------------------------------- Settings persistence
@@ -470,6 +475,12 @@ class MeetingRecorderGUI:
                 theme = str(s.get("ui_theme", self.UI_THEME)).lower()
                 if theme in UI_THEMES:
                     self.UI_THEME = theme
+                default_mode = str(s.get("default_mode", self.DEFAULT_MODE)).lower()
+                if default_mode in ("light", "full"):
+                    self.DEFAULT_MODE = default_mode
+                default_lang = str(s.get("default_language", self.DEFAULT_LANGUAGE))
+                if any(default_lang == code for _, code in LANG_OPTIONS):
+                    self.DEFAULT_LANGUAGE = default_lang
                 try:
                     self.TRANSCRIPT_FONT_SIZE = max(8, min(18, int(s.get(
                         "transcript_font_size", self.TRANSCRIPT_FONT_SIZE))))
@@ -530,6 +541,8 @@ class MeetingRecorderGUI:
                 "share_follow_enabled": self.SHARE_FOLLOW_ENABLED,
                 "ui_theme": self.UI_THEME,
                 "transcript_font_size": self.TRANSCRIPT_FONT_SIZE,
+                "default_mode": self.DEFAULT_MODE,
+                "default_language": self.DEFAULT_LANGUAGE,
                 "capture_region": self.CAPTURE_REGION,
                 "capture_max_edge": self.CAPTURE_MAX_EDGE,
                 "ocr_enabled": self.OCR_ENABLED,
@@ -695,14 +708,16 @@ class MeetingRecorderGUI:
         self.combo_mode = ttk.Combobox(frame_set, width=34, state="readonly",
             values=["軽量（録音のみ）", "高負荷（リアルタイム文字起こし）"])
         self.combo_mode.grid(row=3, column=1, padx=10, pady=3, sticky="ew")
-        self.combo_mode.current(0)
+        self.combo_mode.current(1 if self.DEFAULT_MODE == "full" else 0)
         self.combo_mode.bind("<<ComboboxSelected>>", self._on_mode_changed)
 
         ttk.Label(frame_set, text="文字起こし言語:").grid(row=4, column=0, sticky="w", pady=3)
         self.combo_lang = ttk.Combobox(frame_set, width=34, state="readonly",
             values=[label for label, _ in LANG_OPTIONS])
         self.combo_lang.grid(row=4, column=1, padx=10, pady=3, sticky="ew")
-        self.combo_lang.current(0)
+        lang_idx = next((i for i, (_, code) in enumerate(LANG_OPTIONS)
+                         if code == self.DEFAULT_LANGUAGE), 0)
+        self.combo_lang.current(lang_idx)
         self.combo_lang.bind("<<ComboboxSelected>>", self._on_lang_changed)
         self._translation_enabled_var = tk.BooleanVar(value=False)
         self.chk_translation = ttk.Checkbutton(
@@ -833,6 +848,9 @@ class MeetingRecorderGUI:
             caption_controls, text="📋 コピー", style="Header.TButton",
             command=self._copy_transcript)
         self.btn_copy_transcript.pack(side="right")
+        self.btn_scroll_latest = ttk.Button(
+            caption_controls, text="↓ 最新へ", style="Header.TButton",
+            command=self._scroll_transcript_to_latest)
         ttk.Button(
             caption_controls, text="A+", width=3, style="Header.TButton",
             command=lambda: self._adjust_transcript_font(1),
@@ -862,6 +880,9 @@ class MeetingRecorderGUI:
             state="disabled", relief="flat", bd=0, padx=10, pady=8,
             spacing1=3, spacing2=2, spacing3=5)
         self.transcript_area.pack(fill="both", expand=True)
+        for ev in ("<MouseWheel>", "<ButtonRelease-1>", "<KeyRelease>"):
+            self.transcript_area.bind(ev, lambda _e: self.root.after_idle(
+                self._update_scroll_latest_button), add="+")
 
         frame_translation = ttk.LabelFrame(transcripts, text=" 日本語訳・日本語の発言 ", padding=(8, 6))
         transcripts.add(frame_translation, weight=1)
@@ -873,7 +894,7 @@ class MeetingRecorderGUI:
             spacing1=3, spacing2=2, spacing3=5)
         self.translation_area.pack(fill="both", expand=True)
         self._set_translation_visible(False)
-        self._set_transcript_enabled(False)
+        self._set_transcript_enabled(self.DEFAULT_MODE == "full")
         self._apply_ui_theme(self.UI_THEME, save=False)
 
     # --------------------------------------------------------- Audio device enumeration
@@ -1241,8 +1262,15 @@ class MeetingRecorderGUI:
 
     # ------------------------------------------------ Mode change & pre-load
 
+    def _maybe_preload_startup(self):
+        if (self.DEFAULT_MODE == "full" and not self.is_recording
+                and self._preloaded_transcriber is None):
+            self._preload_model()
+
     def _on_mode_changed(self, _=None):
         is_full = self.combo_mode.current() == 1
+        self.DEFAULT_MODE = "full" if is_full else "light"
+        self._save_settings()
         self._set_transcript_enabled(is_full)
         if self.is_recording:
             threading.Thread(
@@ -1394,6 +1422,8 @@ class MeetingRecorderGUI:
     def _on_lang_changed(self, _=None):
         label = LANG_OPTIONS[self.combo_lang.current()][0]
         lang = LANG_OPTIONS[self.combo_lang.current()][1]
+        self.DEFAULT_LANGUAGE = lang
+        self._save_settings()
         # A single faster-whisper model handles ja/en/etc., so no model
         # reload is needed on language change — just update the target lang.
         self._rt_lang = None if lang == "auto" else lang
@@ -1740,6 +1770,39 @@ class MeetingRecorderGUI:
         threading.Thread(
             target=self._postprocess_worker, args=(folder, "reuse_transcript"), daemon=True
         ).start()
+
+    def _load_latest_recording_shortcut(self, base_dir=None):
+        """Restore the newest recording folder's HTML/AI-summary shortcuts on startup."""
+        root_dir = base_dir or BASE_DIR
+        try:
+            entries = []
+            for name in os.listdir(root_dir):
+                if not re.match(r"^\d{8}_\d{6}_", name):
+                    continue
+                full = os.path.join(root_dir, name)
+                if not os.path.isdir(full):
+                    continue
+                if not (os.path.isfile(os.path.join(full, "metadata.txt"))
+                        or os.path.isfile(os.path.join(full, "audio_main.mp3"))
+                        or os.path.isfile(os.path.join(full, "audio_main.wav"))):
+                    continue
+                entries.append((name, full))
+            if not entries:
+                return
+            entries.sort(reverse=True)
+            newest_dir = entries[0][1]
+            self._last_record_dir = newest_dir
+            html_path = find_report_file(newest_dir, "html")
+            if not html_path:
+                cand = os.path.join(newest_dir, "transcription_final.html")
+                if os.path.isfile(cand):
+                    html_path = cand
+            if html_path:
+                self._set_last_report_html(html_path)
+            elif getattr(self, "btn_quick_summary", None) is not None:
+                self.btn_quick_summary.config(state="normal")
+        except OSError:
+            pass
 
     def _set_last_report_html(self, path):
         if path and os.path.isfile(path):
@@ -3318,12 +3381,38 @@ class MeetingRecorderGUI:
         for start, end in reversed(list(zip(ranges[0::2], ranges[1::2]))):
             self.transcript_area.delete(start, end)
 
+    @staticmethod
+    def _transcript_is_at_bottom(area):
+        try:
+            return area.yview()[1] >= 0.98
+        except Exception:
+            return True
+
+    def _update_scroll_latest_button(self):
+        btn = getattr(self, "btn_scroll_latest", None)
+        ta = getattr(self, "transcript_area", None)
+        if btn is None or ta is None:
+            return
+        if self._transcript_is_at_bottom(ta):
+            if btn.winfo_manager():
+                btn.pack_forget()
+        elif not btn.winfo_manager():
+            btn.pack(side="right", padx=(0, 4))
+
+    def _scroll_transcript_to_latest(self):
+        if getattr(self, "transcript_area", None) is not None:
+            self.transcript_area.see(tk.END)
+        if getattr(self, "translation_area", None) is not None:
+            self.translation_area.see(tk.END)
+        self._update_scroll_latest_button()
+
     def _log_transcript(self, text, speaker="", seconds=None, language="", row_id="",
                         timestamp="", translation_pending=False, show_translation=True):
         ts = timestamp or datetime.datetime.now().strftime('%H:%M:%S')
         who = f" [{speaker}]" if speaker else ""
         prefix = f"[{ts}]{who} "
         if self.REALTIME_CAPTION_MODE != "partial_only":
+            follow = self._transcript_is_at_bottom(self.transcript_area)
             self.transcript_area.config(state="normal")
             self._clear_partial_transcript(speaker)
             self.transcript_area.insert(tk.END, f"[{ts}]", "ts")
@@ -3332,11 +3421,14 @@ class MeetingRecorderGUI:
                 self.transcript_area.insert(tk.END, " ", "body")
                 self.transcript_area.insert(tk.END, f"[{speaker}]", spk_tag)
             self.transcript_area.insert(tk.END, f" {text}\n", "body")
-            self.transcript_area.see(tk.END)
+            if follow:
+                self.transcript_area.see(tk.END)
             self.transcript_area.config(state="disabled")
+            self._update_scroll_latest_button()
             if hasattr(self, "_tr_search_var") and self._tr_search_var.get().strip():
                 self._apply_transcript_search()
         if row_id and show_translation:
+            follow_tr = self._transcript_is_at_bottom(self.translation_area)
             if language == "en":
                 right_text = "翻訳中…" if translation_pending else "英語の翻訳はOFFです"
                 style = "pending" if translation_pending else "unavailable"
@@ -3344,12 +3436,16 @@ class MeetingRecorderGUI:
                 right_text, style = text, "original"
             self.translation_area.config(state="normal")
             self.translation_area.insert(tk.END, prefix + right_text + "\n", (row_id, style))
-            self.translation_area.see(tk.END)
+            if follow_tr:
+                self.translation_area.see(tk.END)
             self.translation_area.config(state="disabled")
 
     def _show_partial_transcript(self, text, stable="", speaker=""):
         if self.REALTIME_CAPTION_MODE == "final_only":
             return
+        follow = self._transcript_is_at_bottom(self.transcript_area)
+        p = getattr(self, "_palette", get_palette("light"))
+        sz = getattr(self, "TRANSCRIPT_FONT_SIZE", 10)
         self.transcript_area.config(state="normal")
         self._clear_partial_transcript(speaker)
         tag = "partial_" + (speaker or "mixed")
@@ -3362,21 +3458,27 @@ class MeetingRecorderGUI:
             self.transcript_area.insert(tk.END, text, (tag, "partial_variable"))
         self.transcript_area.insert(tk.END, "\n", tag)
         self.transcript_area.tag_config(tag)
-        self.transcript_area.tag_config("partial_stable", foreground="#111827",
-                                        font=("BIZ UDゴシック", 10, "bold"))
-        self.transcript_area.tag_config("partial_variable", foreground="#6b7280")
-        self.transcript_area.see(tk.END)
+        self.transcript_area.tag_config("partial_stable", foreground=p["partial_stable"],
+                                        font=("BIZ UDゴシック", sz, "bold"))
+        self.transcript_area.tag_config("partial_variable", foreground=p["partial_var"])
+        if follow:
+            self.transcript_area.see(tk.END)
         self.transcript_area.config(state="disabled")
+        self._update_scroll_latest_button()
 
     def _log_refined_transcript(self, text, speaker=""):
         if self.REALTIME_CAPTION_MODE != "both":
             return
+        follow = self._transcript_is_at_bottom(self.transcript_area)
+        p = getattr(self, "_palette", get_palette("light"))
         self.transcript_area.config(state="normal")
         who = f" [{speaker}]" if speaker else ""
         self.transcript_area.insert(tk.END, f"  ↳ 補正{who}: {text}\n", "refine")
-        self.transcript_area.tag_config("refine", foreground="#2563eb")
-        self.transcript_area.see(tk.END)
+        self.transcript_area.tag_config("refine", foreground=p["refine_fg"])
+        if follow:
+            self.transcript_area.see(tk.END)
         self.transcript_area.config(state="disabled")
+        self._update_scroll_latest_button()
 
     def _detect_monitors(self):
         with mss.MSS() as sct:
@@ -3502,7 +3604,14 @@ class MeetingRecorderGUI:
             self._refresh_action_button_styles()
             threading.Thread(target=self._async_cleanup, daemon=True).start()
 
-    def close(self):
+    def close(self, *, force=False):
+        if self.is_recording and not force:
+            if not messagebox.askyesno(
+                "録音中です",
+                "現在会議を記録中です。\n記録を停止して保存してから終了しますか？",
+                parent=self.root,
+            ):
+                return
         self._stop_server_poll()
         self._stop_share_follow()
         if self.is_recording:

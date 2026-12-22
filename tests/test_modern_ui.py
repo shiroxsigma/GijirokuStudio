@@ -105,6 +105,88 @@ class ModernUiTests(unittest.TestCase):
             self.assertFalse(gui._silence_warned)
             self.assertFalse(gui.label_silence_warn.winfo_manager())
 
+    def test_mode_and_language_persist_across_restarts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            gui = self._build_gui(path)
+            with (patch("gijiroku.gui.SETTINGS_PATH", str(path)),
+                  patch.object(gui, "_preload_model")):
+                gui.combo_mode.current(1)
+                gui._on_mode_changed()
+                gui.combo_lang.current(1)  # 日本語 ("ja")
+                gui._on_lang_changed()
+
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["default_mode"], "full")
+            self.assertEqual(saved["default_language"], "ja")
+
+            top = tk.Toplevel(self.root)
+            with (patch("gijiroku.gui.SETTINGS_PATH", str(path)),
+                  patch.object(MeetingRecorderGUI, "_enumerate_audio_devices"),
+                  patch.object(MeetingRecorderGUI, "_populate_audio_listbox"),
+                  patch.object(MeetingRecorderGUI, "_detect_monitors"),
+                  patch.object(MeetingRecorderGUI, "_tick_level_meter"),
+                  patch.object(MeetingRecorderGUI, "_maybe_preload_startup")):
+                reopened = MeetingRecorderGUI(top)
+                self.assertEqual(reopened.combo_mode.current(), 1)
+                self.assertEqual(reopened.combo_lang.current(), 1)
+                self.assertTrue(reopened._transcript_active)
+                top.destroy()
+
+    def test_close_prompts_during_recording_and_cancels_when_declined(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gui = self._build_gui(Path(tmp) / "settings.json")
+            gui.is_recording = True
+            with (patch("gijiroku.gui.messagebox.askyesno", return_value=False) as ask,
+                  patch.object(gui, "_toggle_recording") as toggle):
+                gui.close()
+            ask.assert_called_once()
+            toggle.assert_not_called()
+            self.assertFalse(gui._close_after_save)
+
+            with (patch("gijiroku.gui.messagebox.askyesno", return_value=True) as ask2,
+                  patch.object(gui, "_toggle_recording") as toggle2):
+                gui.close()
+            ask2.assert_called_once()
+            toggle2.assert_called_once()
+            self.assertTrue(gui._close_after_save)
+
+    def test_smart_auto_scroll_pauses_when_scrolled_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gui = self._build_gui(Path(tmp) / "settings.json")
+            gui.REALTIME_CAPTION_MODE = "final_only"
+            with patch.object(gui.transcript_area, "yview", return_value=(0.1, 0.5)), \
+                 patch.object(gui.transcript_area, "see") as see_mock:
+                gui._log_transcript("新しい発言", speaker=ROLE_OTHER, timestamp="15:00:00")
+            see_mock.assert_not_called()
+            self.assertTrue(gui.btn_scroll_latest.winfo_manager())
+
+            with patch.object(gui.transcript_area, "yview", return_value=(0.5, 1.0)), \
+                 patch.object(gui.transcript_area, "see") as see_mock2:
+                gui._scroll_transcript_to_latest()
+            see_mock2.assert_called_once_with(tk.END)
+            self.assertFalse(gui.btn_scroll_latest.winfo_manager())
+
+    def test_startup_restores_latest_recording_html_and_summary_shortcuts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir = Path(tmp) / "20261220_100000_Old"
+            old_dir.mkdir()
+            (old_dir / "metadata.txt").write_text("MEETING_NAME=Old\n", encoding="utf-8")
+            (old_dir / "meeting_report_Old.html").write_text("<h1>Old</h1>", encoding="utf-8")
+
+            new_dir = Path(tmp) / "20261222_120000_New"
+            new_dir.mkdir()
+            (new_dir / "metadata.txt").write_text("MEETING_NAME=New\n", encoding="utf-8")
+            new_html = new_dir / "meeting_report_New.html"
+            new_html.write_text("<h1>New</h1>", encoding="utf-8")
+
+            gui = self._build_gui(Path(tmp) / "settings.json")
+            gui._load_latest_recording_shortcut(base_dir=tmp)
+            self.assertEqual(gui._last_record_dir, str(new_dir))
+            self.assertEqual(gui._last_report_html, str(new_html))
+            self.assertEqual(str(gui.btn_open_last_html.cget("state")), "normal")
+            self.assertEqual(str(gui.btn_quick_summary.cget("state")), "normal")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -384,6 +384,8 @@ pipenv run python src/main.py --import-video "D:\Videos\meeting.mp4" --video-sna
 | `share_follow_enabled` | `true` | Teams / Zoom / ブラウザの画面共有を検知してキャプチャ対象を自動追従 |
 | `ui_theme` | `light` | GUI テーマ（`light` / `dark`、ヘッダーのテーマボタンで即時切替） |
 | `transcript_font_size` | `10` | 文字起こし欄のフォントサイズ（8〜18、右欄の `A-` / `A+` で調整） |
+| `default_mode` | `light` | 起動時の動作モード（`light` / `full`、選択時に自動保存） |
+| `default_language` | `auto` | 起動時の文字起こし言語（`auto` / `ja` / `en` 等、選択時に自動保存） |
 | `summary_provider` | `none` | `none` / `ollama` / `claude` |
 | `summary_model` | （空） | 空なら各プロバイダの既定 |
 | `ollama_url` | `http://localhost:11434` | Ollama のエンドポイント |
