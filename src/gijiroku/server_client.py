@@ -169,3 +169,13 @@ def submit_recording(folder, server_url, upload_token, on_upload=None):
             return _request(url, token, recording_id, "PUT", archive)
     except (OSError, UnicodeError, zipfile.LargeZipFile):
         raise ServerClientError("録音の送信データを準備できませんでした。") from None
+
+
+def get_status(server_url, upload_token, recording_id):
+    """Current server state of an already submitted recording (None if unknown)."""
+    return _request(
+        normalize_server_url(server_url),
+        validate_upload_token(upload_token),
+        recording_id,
+        "GET",
+    )

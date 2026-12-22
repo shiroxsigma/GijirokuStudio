@@ -380,6 +380,8 @@ pipenv run python src/main.py --import-video "D:\Videos\meeting.mp4" --video-sna
 | `network` | `mode="inherit"` | 通信・プロキシ設定（メニュー **設定 → 通信・プロキシ設定...** から設定。`inherit` / `direct` / `manual`・認証方式 `auto` / `basic` / `ntlm`（Windows統合認証 SSPI 対応）・認証情報の Windows DPAPI 暗号化保存・`no_proxy`・カスタムCA証明書 PEM・接続テストに対応） |
 | `echo_delay_ms` | `0` | AECへ渡す再生→マイクの遅延ヒント（`0`は自動推定） |
 | `marker_hotkey` | `ctrl+shift+m` | マーカーのグローバルホットキー |
+| `share_switch_hotkey` | `ctrl+shift+s` | 録音中に前面ウィンドウ（資料等）と元の対象を切替えるグローバルホットキー（空欄で無効） |
+| `share_follow_enabled` | `true` | Teams / Zoom / ブラウザの画面共有を検知してキャプチャ対象を自動追従 |
 | `summary_provider` | `none` | `none` / `ollama` / `claude` |
 | `summary_model` | （空） | 空なら各プロバイダの既定 |
 | `ollama_url` | `http://localhost:11434` | Ollama のエンドポイント |

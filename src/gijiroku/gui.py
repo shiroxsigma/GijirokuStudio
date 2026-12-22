@@ -43,8 +43,9 @@ from .network import (
     serialize_network_settings, test_network_connectivity,
     validate_network_settings,
 )
-from .server_client import (ServerClientError, normalize_server_url, submit_recording,
-                            validate_upload_token)
+from .server_client import (ServerClientError, get_status, normalize_server_url,
+                            submit_recording, validate_upload_token)
+from .share_follow import active_foreground_target, detect_share_source
 from .window_preview import WindowPreview, pick_window
 from .translation import (TRANSLATION_MODELS, DEFAULT_TRANSLATION_MODEL,
                           create_translation_model, EnglishTranslationWorker, TranslationRequest)
@@ -378,8 +379,17 @@ class MeetingRecorderGUI:
         self.TRANSLATION_THREADS = 1
         self.ECHO_DELAY_MS = 0
 
-        # System-wide key for marking an important moment mid-meeting
+        # System-wide keys for marking moments and toggling capture target mid-meeting
         self.MARKER_HOTKEY = "ctrl+shift+m"
+        self.SHARE_SWITCH_HOTKEY = "ctrl+shift+s"
+        self.SHARE_FOLLOW_ENABLED = True
+        self._share_hotkey = None
+        self._share_follow_timer = None
+        self._capture_base_source = None
+        self._capture_active_source = None
+        self._share_manual_override = False
+        self._server_poll_stop = threading.Event()
+        self._server_poll_timer = None
 
         # Screen capture area: None = whole display, else an mss rect
         self.CAPTURE_REGION = None
@@ -446,6 +456,8 @@ class MeetingRecorderGUI:
                 self.ECHO_DELAY_MS = int(s.get(
                     "echo_delay_ms", self.ECHO_DELAY_MS))
                 self.MARKER_HOTKEY = str(s.get("marker_hotkey", self.MARKER_HOTKEY))
+                self.SHARE_SWITCH_HOTKEY = str(s.get("share_switch_hotkey", self.SHARE_SWITCH_HOTKEY))
+                self.SHARE_FOLLOW_ENABLED = bool(s.get("share_follow_enabled", self.SHARE_FOLLOW_ENABLED))
                 self.CAPTURE_MAX_EDGE = int(s.get("capture_max_edge", self.CAPTURE_MAX_EDGE))
                 region = s.get("capture_region")
                 if isinstance(region, dict) and all(
@@ -497,6 +509,8 @@ class MeetingRecorderGUI:
                 "translation_threads": self.TRANSLATION_THREADS,
                 "echo_delay_ms": self.ECHO_DELAY_MS,
                 "marker_hotkey": self.MARKER_HOTKEY,
+                "share_switch_hotkey": self.SHARE_SWITCH_HOTKEY,
+                "share_follow_enabled": self.SHARE_FOLLOW_ENABLED,
                 "capture_region": self.CAPTURE_REGION,
                 "capture_max_edge": self.CAPTURE_MAX_EDGE,
                 "ocr_enabled": self.OCR_ENABLED,
@@ -578,6 +592,10 @@ class MeetingRecorderGUI:
         self.btn_region_clear = ttk.Button(region_row, text="🗑 解除",
             width=7, command=self._clear_capture_region)
         self.btn_region_clear.pack(side="left", padx=(4, 0))
+        self.btn_switch_target = ttk.Button(
+            region_row, text="🔀 前面へ切替", command=self._toggle_share_source,
+            state="disabled")
+        self.btn_switch_target.pack(side="left", padx=(4, 0))
         self.label_region = ttk.Label(region_row, text="", font=("BIZ UDゴシック", 8),
             foreground="#6b7280")
         self.label_region.pack(side="left", padx=(8, 0))
@@ -637,6 +655,11 @@ class MeetingRecorderGUI:
             frame_set, text="マイクを録音",
             variable=self._record_microphone_var, command=self._on_microphone_toggle)
         self.chk_microphone.grid(row=6, column=1, padx=10, pady=2, sticky="w")
+        self._share_follow_var = tk.BooleanVar(value=self.SHARE_FOLLOW_ENABLED)
+        self.chk_share_follow = ttk.Checkbutton(
+            frame_set, text="画面共有を自動追従（Teams / Zoom / ブラウザ）",
+            variable=self._share_follow_var, command=self._on_share_follow_toggle)
+        self.chk_share_follow.grid(row=7, column=1, padx=10, pady=2, sticky="w")
 
         frame_level = ttk.Frame(sidebar, padding=(15, 2))
         self._show_level_var = tk.BooleanVar(value=True)
@@ -1293,7 +1316,7 @@ class MeetingRecorderGUI:
         result_queue = queue.SimpleQueue()
         threading.Thread(target=self._server_request_worker, args=(folder, url, token, result_queue),
                          daemon=True).start()
-        self.root.after(100, self._check_server_request, result_queue, url)
+        self.root.after(100, self._check_server_request, result_queue, url, token)
 
     @staticmethod
     def _server_request_worker(folder, url, token, result_queue):
@@ -1306,16 +1329,16 @@ class MeetingRecorderGUI:
         except Exception:
             result_queue.put(("error", "録音の送信処理でエラーが発生しました。"))
 
-    def _check_server_request(self, result_queue, server_url=""):
+    def _check_server_request(self, result_queue, server_url="", upload_token=""):
         try:
             phase, result = result_queue.get_nowait()
         except queue.Empty:
-            self.root.after(100, self._check_server_request, result_queue, server_url)
+            self.root.after(100, self._check_server_request, result_queue, server_url, upload_token)
             return
         if phase == "uploading":
             self.btn_postprocess.config(text="送信中...")
             self.label_progress.config(text="録音を準備・送信中...")
-            self.root.after(100, self._check_server_request, result_queue, server_url)
+            self.root.after(100, self._check_server_request, result_queue, server_url, upload_token)
             return
         self._post_running = False
         self._finish_postprocess_ui("成功" if phase == "done" else "失敗")
@@ -1332,17 +1355,111 @@ class MeetingRecorderGUI:
         self.label_progress.config(text=status)
         self._log(f"[サーバー] {status}")
         if result["state"] == "completed" and server_url:
-            report_url = f"{server_url}/meetings/{result['id']}/meeting_report.html"
-            if messagebox.askyesno(
-                "サーバー後処理完了",
-                f"{status}\n\nブラウザで議事録を開きますか？\n（未ログイン時は共有リンク画面へ移動します）",
-                parent=self.root,
-            ):
-                webbrowser.open(report_url)
+            self._open_shared_report(server_url, result["id"], status)
+        elif result["state"] in ("queued", "running") and server_url and upload_token:
+            self._start_server_poll(server_url, upload_token, result["id"])
         elif result["state"] == "failed":
             detail = str(result.get("error") or "")[:300]
             messagebox.showwarning("サーバー後処理", f"{status}\n\n{detail}" if detail else status,
                                    parent=self.root)
+
+    def _open_shared_report(self, server_url, recording_id, status_text):
+        report_url = f"{server_url}/meetings/{recording_id}/meeting_report.html"
+        if messagebox.askyesno(
+            "サーバー後処理完了",
+            f"{status_text}\n\nブラウザで議事録を開きますか？\n（未ログイン時は共有リンク画面へ移動します）",
+            parent=self.root,
+        ):
+            webbrowser.open(report_url)
+
+    def _stop_server_poll(self):
+        self._server_poll_stop.set()
+        if self._server_poll_timer is not None:
+            try:
+                self.root.after_cancel(self._server_poll_timer)
+            except Exception:
+                pass
+            self._server_poll_timer = None
+
+    def _start_server_poll(self, server_url, upload_token, recording_id):
+        self._stop_server_poll()
+        self._server_poll_stop = threading.Event()
+        stop_evt = self._server_poll_stop
+        poll_queue = queue.SimpleQueue()
+        threading.Thread(
+            target=self._server_poll_worker,
+            args=(server_url, upload_token, recording_id, stop_evt, poll_queue),
+            daemon=True,
+        ).start()
+        self._server_poll_timer = self.root.after(
+            300, self._check_server_poll, poll_queue, server_url, recording_id, stop_evt)
+
+    @staticmethod
+    def _server_poll_worker(server_url, upload_token, recording_id, stop_evt, poll_queue,
+                            interval=3.0):
+        failures = 0
+        last_state = None
+        while not stop_evt.is_set():
+            if stop_evt.wait(interval):
+                return
+            try:
+                result = get_status(server_url, upload_token, recording_id)
+                failures = 0
+            except ServerClientError as exc:
+                failures += 1
+                if failures >= 3:
+                    poll_queue.put(("error", str(exc)))
+                    return
+                continue
+            except Exception:
+                failures += 1
+                if failures >= 3:
+                    poll_queue.put(("error", "サーバーの処理状況を確認できませんでした。"))
+                    return
+                continue
+            if result is None:
+                poll_queue.put(("error", "サーバー上のジョブが見つかりませんでした。"))
+                return
+            state = result.get("state")
+            if state != last_state:
+                last_state = state
+                poll_queue.put(("state", result))
+            if state in ("completed", "failed"):
+                return
+
+    def _check_server_poll(self, poll_queue, server_url, recording_id, stop_evt):
+        self._server_poll_timer = None
+        if stop_evt.is_set():
+            return
+        try:
+            kind, payload = poll_queue.get_nowait()
+        except queue.Empty:
+            self._server_poll_timer = self.root.after(
+                500, self._check_server_poll, poll_queue, server_url, recording_id, stop_evt)
+            return
+        if kind == "error":
+            self._log(f"[サーバー監視終了] {payload}")
+            return
+        state = payload.get("state")
+        labels = {
+            "queued": "サーバー待機中...",
+            "running": "サーバーで議事録を生成中...",
+            "completed": "サーバーで議事録の生成が完了",
+            "failed": "サーバーで議事録の生成に失敗",
+        }
+        text = labels.get(state, str(state))
+        self.label_progress.config(text=text)
+        self._log(f"[サーバー] {text}")
+        if state == "completed":
+            self._open_shared_report(server_url, recording_id, text)
+            return
+        if state == "failed":
+            detail = str(payload.get("error") or "")[:300]
+            messagebox.showwarning("サーバー後処理", f"{text}\n\n{detail}" if detail else text,
+                                   parent=self.root)
+            return
+        self._server_poll_timer = self.root.after(
+            500, self._check_server_poll, poll_queue, server_url, recording_id, stop_evt)
 
     def _run_postprocess(self, folder=None):
         if self._post_running:
@@ -1547,6 +1664,27 @@ class MeetingRecorderGUI:
         self._update_region_label()
         if self._is_region_mode() and not self.CAPTURE_REGION:
             self._select_capture_region()
+        self._refresh_target_preview()
+
+    def _refresh_target_preview(self):
+        """Show a live monitor/region preview when a non-window target is chosen."""
+        if self.is_recording or not hasattr(self, "preview"):
+            return
+        choice = self.combo_monitor.get()
+        if choice in self._window_choices:
+            return
+        try:
+            with mss.MSS() as sct:
+                if self._is_region_mode() and self.CAPTURE_REGION:
+                    rect = dict(self.CAPTURE_REGION)
+                else:
+                    idx = self.combo_monitor.current()
+                    if idx < 0 or idx >= len(sct.monitors):
+                        return
+                    rect = dict(sct.monitors[idx])
+            self.preview.show_monitor(rect, label=choice)
+        except Exception:
+            pass
 
     def _clear_capture_region(self):
         self.CAPTURE_REGION = None
@@ -1707,6 +1845,7 @@ class MeetingRecorderGUI:
                 self.combo_monitor.current(values.index(REGION_CHOICE))
         self._save_settings()
         self._update_region_label()
+        self._refresh_target_preview()
         self._log(f"キャプチャ範囲: {rect['width']}×{rect['height']} "
                   f"(x={rect['left']}, y={rect['top']})")
 
@@ -2648,19 +2787,128 @@ class MeetingRecorderGUI:
             print(f"[言語セグメント書き込み警告] {e}")
 
     def _start_hotkey(self):
-        """Register the marker hotkey for the duration of the recording."""
+        """Register marker and capture-switch hotkeys for the duration of recording."""
         self._stop_hotkey()
-        if not self.MARKER_HOTKEY:
-            return
-        self._hotkey = _GlobalHotkey(self.MARKER_HOTKEY, self._add_marker,
-                                     log=lambda m: self.root.after(0, self._log, m))
-        if self._hotkey.start():
-            self._log(f"マーカーのホットキー: {self.MARKER_HOTKEY}（他アプリ使用中でも有効）")
+        if self.MARKER_HOTKEY:
+            self._hotkey = _GlobalHotkey(self.MARKER_HOTKEY, self._add_marker,
+                                         log=lambda m: self.root.after(0, self._log, m))
+            if self._hotkey.start():
+                self._log(f"マーカーのホットキー: {self.MARKER_HOTKEY}（他アプリ使用中でも有効）")
+        if self.SHARE_SWITCH_HOTKEY:
+            self._share_hotkey = _GlobalHotkey(
+                self.SHARE_SWITCH_HOTKEY,
+                lambda: self.root.after(0, self._toggle_share_source),
+                log=lambda m: self.root.after(0, self._log, m),
+            )
+            if self._share_hotkey.start():
+                self._log(f"前面ウィンドウ切替ホットキー: {self.SHARE_SWITCH_HOTKEY}（どのアプリでも有効）")
 
     def _stop_hotkey(self):
         if self._hotkey is not None:
             self._hotkey.stop()
             self._hotkey = None
+        if getattr(self, "_share_hotkey", None) is not None:
+            self._share_hotkey.stop()
+            self._share_hotkey = None
+
+    def _on_share_follow_toggle(self):
+        self.SHARE_FOLLOW_ENABLED = self._share_follow_var.get()
+        self._save_settings()
+        self._log("画面共有の自動追従: " + ("ON" if self.SHARE_FOLLOW_ENABLED else "OFF"))
+        if (not self.SHARE_FOLLOW_ENABLED and self.is_recording
+                and not self._share_manual_override
+                and self._capture_base_source is not None):
+            self._set_capture_source(self._capture_base_source, reason="自動追従OFFで元の対象に復帰")
+
+    @staticmethod
+    def _share_source_name(source):
+        if not source:
+            return ""
+        kind, value = source
+        if kind == "window":
+            return f"ウィンドウ「{value[0]}」"
+        return f"画面 {value['width']}×{value['height']} (x={value['left']}, y={value['top']})"
+
+    def _set_capture_source(self, source, *, reason=""):
+        if source is None or source == self._capture_active_source:
+            return
+        self._capture_active_source = source
+        kind, value = source
+        if kind == "window":
+            self._recording_window = value
+            self._recording_rect = None
+            if hasattr(self, "preview"):
+                self.preview.start_window(*value)
+                self.preview.stop_button.configure(state="disabled")
+        else:
+            self._recording_window = None
+            self._recording_rect = dict(value)
+            if hasattr(self, "preview"):
+                label = f"{reason}: {self._share_source_name(source)}" if reason else self._share_source_name(source)
+                self.preview.show_monitor(value, label=label)
+        prefix = f"{reason} → " if reason else "キャプチャ切替 → "
+        self._log(f"{prefix}{self._share_source_name(source)}")
+
+    def _start_share_follow(self):
+        self._stop_share_follow()
+        self._share_manual_override = False
+        if self._recording_window is not None:
+            self._capture_base_source = ("window", self._recording_window)
+        elif self._recording_rect is not None:
+            self._capture_base_source = ("monitor", dict(self._recording_rect))
+        else:
+            self._capture_base_source = None
+        self._capture_active_source = self._capture_base_source
+        self._share_follow_timer = self.root.after(1000, self._tick_share_follow)
+
+    def _stop_share_follow(self):
+        if getattr(self, "_share_follow_timer", None) is not None:
+            try:
+                self.root.after_cancel(self._share_follow_timer)
+            except Exception:
+                pass
+            self._share_follow_timer = None
+        self._share_manual_override = False
+        self._capture_base_source = None
+        self._capture_active_source = None
+
+    def _tick_share_follow(self):
+        self._share_follow_timer = None
+        if not self.is_recording:
+            return
+        try:
+            if self.SHARE_FOLLOW_ENABLED and not self._share_manual_override:
+                detected = detect_share_source()
+                if detected is not None:
+                    self._set_capture_source(detected, reason="画面共有を検知")
+                elif self._capture_base_source is not None and self._capture_active_source != self._capture_base_source:
+                    self._set_capture_source(self._capture_base_source, reason="画面共有終了・元の対象に復帰")
+        except Exception as exc:
+            print(f"[共有追従警告] {exc}")
+        if self.is_recording:
+            self._share_follow_timer = self.root.after(1000, self._tick_share_follow)
+
+    def _toggle_share_source(self):
+        """Toggle capture between the active foreground window and the original target."""
+        if not self.is_recording:
+            return
+        if self._share_manual_override:
+            self._share_manual_override = False
+            if hasattr(self, "btn_switch_target"):
+                self.btn_switch_target.config(text="🔀 前面へ切替")
+            if self._capture_base_source is not None:
+                self._set_capture_source(self._capture_base_source, reason="元のキャプチャ対象に復帰")
+            return
+        fg = active_foreground_target()
+        if fg is not None and fg != self._capture_active_source:
+            self._share_manual_override = True
+            if hasattr(self, "btn_switch_target"):
+                self.btn_switch_target.config(text="↩ 元の対象へ戻す")
+            self._set_capture_source(fg, reason="前面ウィンドウへ手動切替")
+        elif self._capture_base_source is not None and self._capture_active_source != self._capture_base_source:
+            self._set_capture_source(self._capture_base_source, reason="元のキャプチャ対象に復帰")
+        else:
+            self._log("切替先の前面ウィンドウが見つかりません（資料ウィンドウをアクティブにして再実行してください）")
 
     def _add_marker(self, label=None):
         """Bookmark the current moment. Callable from the UI or the hotkey thread."""
@@ -2894,7 +3142,9 @@ class MeetingRecorderGUI:
             self.btn_manual_snap.config(state="normal")
             self.btn_marker.config(state="normal")
             self.btn_apply_audio.config(state="normal")
+            self.btn_switch_target.config(state="normal", text="🔀 前面へ切替")
             self._start_hotkey()
+            self._start_share_follow()
             self.combo_monitor.config(state="disabled")
             self.btn_region.config(state="disabled")
             self.btn_region_clear.config(state="disabled")
@@ -2909,14 +3159,18 @@ class MeetingRecorderGUI:
             self.is_recording = False
             self.stop_event.set()
             self._stop_hotkey()
+            self._stop_share_follow()
             self.btn_toggle.config(state="disabled")
             self.btn_manual_snap.config(state="disabled")
             self.btn_marker.config(state="disabled")
             self.btn_apply_audio.config(state="disabled")
+            self.btn_switch_target.config(state="disabled", text="🔀 前面へ切替")
             self.label_status.config(text="ステータス: 保存処理中...", foreground="#f59e0b")
             threading.Thread(target=self._async_cleanup, daemon=True).start()
 
     def close(self):
+        self._stop_server_poll()
+        self._stop_share_follow()
         if self.is_recording:
             self._close_after_save = True
             self._toggle_recording()
@@ -2929,6 +3183,7 @@ class MeetingRecorderGUI:
         if self._close_after_save:
             self.root.destroy()
             return
+        self._stop_share_follow()
         self._recording_window = None
         self.preview.pick_button.configure(state="normal")
         self.pick_record_button.configure(state="normal")
@@ -2944,6 +3199,7 @@ class MeetingRecorderGUI:
         self.btn_manual_snap.config(state="disabled")
         self.btn_marker.config(state="disabled")
         self.btn_apply_audio.config(state="disabled")
+        self.btn_switch_target.config(state="disabled", text="🔀 前面へ切替")
         self._audio_reconfig_queue = None
         self.label_status.config(text="ステータス: 停止中", foreground="#6b7280")
         for w in (self.combo_monitor, self.combo_mode):
@@ -3055,7 +3311,8 @@ class MeetingRecorderGUI:
                 if dt > 0:
                     time.sleep(dt)
                 try:
-                    img = self._grab_image(sct, monitor)
+                    current_rect = self._recording_rect or monitor
+                    img = self._grab_image(sct, current_rect)
                     h = imagehash.dhash(img)
                 except Exception as e:
                     self.root.after(0, self._log, f"[画面エラー] {e}")

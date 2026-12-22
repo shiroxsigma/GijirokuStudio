@@ -69,6 +69,8 @@ class WindowPreview(ttk.Frame):
         self.target = None
         self.latest_image = None
         self.timer = None
+        self.monitor_timer = None
+        self._monitor_sct = None
         self.photo = None
         bar = ttk.Frame(self)
         bar.pack(fill="x", pady=(0, 6))
@@ -196,7 +198,53 @@ class WindowPreview(ttk.Frame):
 
         draw()
 
+    def show_monitor(self, rect, label="画面プレビュー"):
+        """Live preview of a monitor or capture region via mss (500 ms interval)."""
+        self.stop()
+        try:
+            import mss
+            sct = mss.MSS()
+        except Exception as exc:
+            self.status.configure(text=f"画面のプレビューを開始できません: {exc}")
+            return
+        self._monitor_sct = sct
+        self.status.configure(text=label)
+
+        def draw():
+            self.monitor_timer = None
+            if self._monitor_sct is None:
+                return
+            try:
+                shot = self._monitor_sct.grab(rect)
+                source = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                self.latest_image = source
+                if self.canvas.winfo_ismapped():
+                    size = (max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height()))
+                    scale = min(size[0] / source.width, size[1] / source.height)
+                    target = (max(1, round(source.width * scale)), max(1, round(source.height * scale)))
+                    self.photo = ImageTk.PhotoImage(source.resize(target, Image.Resampling.BILINEAR))
+                    self.canvas.delete("frame")
+                    self.canvas.create_image(size[0] // 2, size[1] // 2, image=self.photo, tags="frame")
+                    self.canvas.tag_lower("frame")
+            except Exception as exc:
+                self.status.configure(text=f"画面のプレビューを取得できません: {exc}")
+            self.monitor_timer = self.after(500, draw)
+
+        draw()
+
+    def _stop_monitor(self):
+        if self.monitor_timer is not None:
+            self.after_cancel(self.monitor_timer)
+            self.monitor_timer = None
+        sct, self._monitor_sct = getattr(self, "_monitor_sct", None), None
+        if sct is not None:
+            try:
+                sct.close()
+            except Exception:
+                pass
+
     def stop(self):
+        self._stop_monitor()
         self.target = None
         self.reconnect_button.configure(state="disabled")
         if self.timer is not None:
@@ -215,6 +263,7 @@ class WindowPreview(ttk.Frame):
     def _destroy(self, event):
         if event.widget is not self:
             return
+        self._stop_monitor()
         if self._snapshot_timer is not None:
             self.after_cancel(self._snapshot_timer)
             self._snapshot_timer = None
