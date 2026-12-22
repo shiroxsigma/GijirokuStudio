@@ -36,7 +36,7 @@ from .asr.haas import describe_haas_runtime
 from .asr.realtime import PartialLeakageGuard, remove_cross_role_duplicates
 from .asr.speech_cpp import HAAS_DEVICES, format_haas_keywords
 from .asr.whisper import load_whisper_model
-from .settings import load_glossary, save_glossary
+from .settings import load_glossary, override_app_settings, save_glossary
 from .network import (
     NETWORK_AUTH_MODES, NETWORK_MODES, NetworkConfigError, apply_network_settings,
     default_network_settings, normalize_network_settings,
@@ -46,6 +46,7 @@ from .network import (
 from .server_client import (ServerClientError, get_status, normalize_server_url,
                             submit_recording, validate_upload_token)
 from .share_follow import active_foreground_target, detect_share_source
+from .ui_theme import UI_THEMES, apply_ttk_theme, get_palette, style_flat_button
 from .window_preview import WindowPreview, pick_window
 from .translation import (TRANSLATION_MODELS, DEFAULT_TRANSLATION_MODEL,
                           create_translation_model, EnglishTranslationWorker, TranslationRequest)
@@ -383,6 +384,14 @@ class MeetingRecorderGUI:
         self.MARKER_HOTKEY = "ctrl+shift+m"
         self.SHARE_SWITCH_HOTKEY = "ctrl+shift+s"
         self.SHARE_FOLLOW_ENABLED = True
+        self.UI_THEME = "light"
+        self.TRANSCRIPT_FONT_SIZE = 10
+        self._palette = get_palette(self.UI_THEME)
+        self._transcript_active = False
+        self._log_count = 0
+        self._log_expanded = False
+        self._last_nonzero_audio_ts = 0.0
+        self._silence_warned = False
         self._share_hotkey = None
         self._share_follow_timer = None
         self._capture_base_source = None
@@ -458,6 +467,14 @@ class MeetingRecorderGUI:
                 self.MARKER_HOTKEY = str(s.get("marker_hotkey", self.MARKER_HOTKEY))
                 self.SHARE_SWITCH_HOTKEY = str(s.get("share_switch_hotkey", self.SHARE_SWITCH_HOTKEY))
                 self.SHARE_FOLLOW_ENABLED = bool(s.get("share_follow_enabled", self.SHARE_FOLLOW_ENABLED))
+                theme = str(s.get("ui_theme", self.UI_THEME)).lower()
+                if theme in UI_THEMES:
+                    self.UI_THEME = theme
+                try:
+                    self.TRANSCRIPT_FONT_SIZE = max(8, min(18, int(s.get(
+                        "transcript_font_size", self.TRANSCRIPT_FONT_SIZE))))
+                except (TypeError, ValueError):
+                    pass
                 self.CAPTURE_MAX_EDGE = int(s.get("capture_max_edge", self.CAPTURE_MAX_EDGE))
                 region = s.get("capture_region")
                 if isinstance(region, dict) and all(
@@ -511,6 +528,8 @@ class MeetingRecorderGUI:
                 "marker_hotkey": self.MARKER_HOTKEY,
                 "share_switch_hotkey": self.SHARE_SWITCH_HOTKEY,
                 "share_follow_enabled": self.SHARE_FOLLOW_ENABLED,
+                "ui_theme": self.UI_THEME,
+                "transcript_font_size": self.TRANSCRIPT_FONT_SIZE,
                 "capture_region": self.CAPTURE_REGION,
                 "capture_max_edge": self.CAPTURE_MAX_EDGE,
                 "ocr_enabled": self.OCR_ENABLED,
@@ -531,6 +550,8 @@ class MeetingRecorderGUI:
     # ------------------------------------------------------------------ UI
 
     def create_widgets(self):
+        self._palette = apply_ttk_theme(self.root, self.UI_THEME)
+
         # ---- Menu bar ----
         menubar = tk.Menu(self.root)
         menu_settings = tk.Menu(menubar, tearoff=0)
@@ -539,6 +560,7 @@ class MeetingRecorderGUI:
                                   command=self._open_glossary_dialog)
         menu_settings.add_command(label="動作モード・サーバー接続...", command=self._open_server_settings)
         menu_settings.add_command(label="通信・プロキシ設定...", command=self._open_network_settings)
+        menu_settings.add_command(label="テーマ切替（ライト / ダーク）", command=self._toggle_ui_theme)
         menu_settings.add_separator()
         menu_settings.add_command(label="設定をリセット", command=self._reset_settings)
         menubar.add_cascade(label="設定", menu=menu_settings)
@@ -548,6 +570,43 @@ class MeetingRecorderGUI:
         menubar.add_cascade(label="記録", menu=menu_rec)
         self.root.config(menu=menubar)
 
+        # ---- Modern Top Header Bar ----
+        self._header_bar = ttk.Frame(self.root, style="Header.TFrame", padding=(14, 8))
+        self._header_bar.pack(fill="x")
+        ttk.Label(self._header_bar, text="🎙 GijirokuStudio", style="Header.TLabel").pack(side="left")
+        self.label_status = tk.Label(
+            self._header_bar, text="● 待機中", font=("BIZ UDゴシック", 9, "bold"),
+            padx=10, pady=3, relief="flat", bd=0,
+        )
+        self.label_status.pack(side="left", padx=(12, 0))
+        self.label_silence_warn = tk.Label(
+            self._header_bar, text="", font=("BIZ UDゴシック", 8, "bold"),
+            padx=8, pady=3, relief="flat", bd=0,
+        )
+
+        header_actions = ttk.Frame(self._header_bar, style="Header.TFrame")
+        header_actions.pack(side="right")
+        self.btn_theme = ttk.Button(
+            header_actions, text="🌙 ダーク" if self.UI_THEME == "light" else "☀ ライト",
+            style="Header.TButton", command=self._toggle_ui_theme,
+        )
+        self.btn_theme.pack(side="left", padx=(0, 6))
+        ttk.Button(
+            header_actions, text="📖 用語辞書", style="Header.TButton",
+            command=self._open_glossary_dialog,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            header_actions, text="📁 記録一覧", style="Header.TButton",
+            command=self._open_recordings_browser,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            header_actions, text="⚙ 設定", style="Header.TButton",
+            command=self._open_settings_dialog,
+        ).pack(side="left")
+
+        self._header_sep = tk.Frame(self.root, height=1, bd=0, highlightthickness=0)
+        self._header_sep.pack(fill="x")
+
         body = ttk.Frame(self.root)
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=3)
@@ -556,7 +615,7 @@ class MeetingRecorderGUI:
         sidebar = ttk.Frame(body)
         sidebar.grid(row=0, column=0, sticky="nsew")
         transcripts = ttk.Panedwindow(body, orient="horizontal")
-        transcripts.grid(row=0, column=1, sticky="nsew", padx=(0, 10), pady=8)
+        transcripts.grid(row=0, column=1, sticky="nsew", padx=(4, 12), pady=10)
         self._transcript_panes = transcripts
         self._translation_layout_pending = False
         transcripts.bind("<Map>", self._on_transcript_layout, add="+")
@@ -567,22 +626,22 @@ class MeetingRecorderGUI:
         tabs.add(self.preview, text=" 会議プレビュー ")
         settings_tab = ttk.Frame(tabs)
         tabs.add(settings_tab, text=" 録画設定・ログ ")
-        frame_set = ttk.Frame(settings_tab, padding=6)
+        frame_set = ttk.Frame(settings_tab, padding=(10, 8))
         frame_set.pack(fill="x")
 
-        ttk.Label(frame_set, text="会議名:").grid(row=0, column=0, sticky="w", pady=2)
-        self.entry_meeting = ttk.Entry(frame_set, width=32)
-        self.entry_meeting.grid(row=0, column=1, padx=10, pady=2)
+        ttk.Label(frame_set, text="会議名:").grid(row=0, column=0, sticky="w", pady=3)
+        self.entry_meeting = ttk.Entry(frame_set, width=34)
+        self.entry_meeting.grid(row=0, column=1, padx=10, pady=3, sticky="ew")
 
-        ttk.Label(frame_set, text="対象画面:").grid(row=1, column=0, sticky="nw", pady=2)
+        ttk.Label(frame_set, text="対象画面:").grid(row=1, column=0, sticky="nw", pady=3)
         mon_frame = ttk.Frame(frame_set)
-        mon_frame.grid(row=1, column=1, padx=10, pady=2, sticky="w")
-        self.combo_monitor = ttk.Combobox(mon_frame, width=32, state="readonly")
-        self.combo_monitor.pack(anchor="w")
+        mon_frame.grid(row=1, column=1, padx=10, pady=3, sticky="ew")
+        self.combo_monitor = ttk.Combobox(mon_frame, width=34, state="readonly")
+        self.combo_monitor.pack(anchor="w", fill="x")
         self.combo_monitor.bind("<<ComboboxSelected>>", self._on_monitor_changed)
 
         region_row = ttk.Frame(mon_frame)
-        region_row.pack(anchor="w", pady=(3, 0))
+        region_row.pack(anchor="w", pady=(4, 0))
         self.pick_record_button = ttk.Button(region_row, text="ウィンドウを選ぶ",
                                             command=self._pick_record_window)
         self.pick_record_button.pack(side="left", padx=(0, 4))
@@ -596,13 +655,12 @@ class MeetingRecorderGUI:
             region_row, text="🔀 前面へ切替", command=self._toggle_share_source,
             state="disabled")
         self.btn_switch_target.pack(side="left", padx=(4, 0))
-        self.label_region = ttk.Label(region_row, text="", font=("BIZ UDゴシック", 8),
-            foreground="#6b7280")
+        self.label_region = ttk.Label(region_row, text="", style="Muted.TLabel")
         self.label_region.pack(side="left", padx=(8, 0))
 
-        ttk.Label(frame_set, text="音声デバイス:").grid(row=2, column=0, sticky="nw", pady=2)
+        ttk.Label(frame_set, text="音声デバイス:").grid(row=2, column=0, sticky="nw", pady=3)
         audio_frame = ttk.Frame(frame_set)
-        audio_frame.grid(row=2, column=1, padx=10, pady=2, sticky="w")
+        audio_frame.grid(row=2, column=1, padx=10, pady=3, sticky="ew")
 
         lb_row = ttk.Frame(audio_frame)
         lb_row.pack(fill="x")
@@ -610,6 +668,7 @@ class MeetingRecorderGUI:
         self.listbox_audio = tk.Listbox(
             lb_row, selectmode="extended", height=5, width=42,
             font=("BIZ UDゴシック", 9), exportselection=False,
+            relief="flat", bd=1, highlightthickness=1,
             yscrollcommand=self._audio_scroll.set)
         self._audio_scroll.config(command=self.listbox_audio.yview)
         self.listbox_audio.pack(side="left", fill="x", expand=True)
@@ -617,7 +676,7 @@ class MeetingRecorderGUI:
 
         ttk.Label(audio_frame,
             text="※ Ctrl/Shift+クリックで複数選択（スピーカー・マイク混在可）",
-            font=("BIZ UDゴシック", 8), foreground="#6b7280").pack(anchor="w", pady=(2, 0))
+            style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
         audio_btn_row = ttk.Frame(audio_frame)
         audio_btn_row.pack(anchor="w", pady=(4, 0))
         self.btn_refresh_audio = ttk.Button(audio_btn_row, text="🔄 デバイス再検出",
@@ -632,17 +691,17 @@ class MeetingRecorderGUI:
             command=self._apply_live_audio_devices, state="disabled")
         self.btn_apply_audio.pack(side="left")
 
-        ttk.Label(frame_set, text="動作モード:").grid(row=3, column=0, sticky="w", pady=2)
-        self.combo_mode = ttk.Combobox(frame_set, width=32, state="readonly",
+        ttk.Label(frame_set, text="動作モード:").grid(row=3, column=0, sticky="w", pady=3)
+        self.combo_mode = ttk.Combobox(frame_set, width=34, state="readonly",
             values=["軽量（録音のみ）", "高負荷（リアルタイム文字起こし）"])
-        self.combo_mode.grid(row=3, column=1, padx=10, pady=2)
+        self.combo_mode.grid(row=3, column=1, padx=10, pady=3, sticky="ew")
         self.combo_mode.current(0)
         self.combo_mode.bind("<<ComboboxSelected>>", self._on_mode_changed)
 
-        ttk.Label(frame_set, text="文字起こし言語:").grid(row=4, column=0, sticky="w", pady=2)
-        self.combo_lang = ttk.Combobox(frame_set, width=32, state="readonly",
+        ttk.Label(frame_set, text="文字起こし言語:").grid(row=4, column=0, sticky="w", pady=3)
+        self.combo_lang = ttk.Combobox(frame_set, width=34, state="readonly",
             values=[label for label, _ in LANG_OPTIONS])
-        self.combo_lang.grid(row=4, column=1, padx=10, pady=2)
+        self.combo_lang.grid(row=4, column=1, padx=10, pady=3, sticky="ew")
         self.combo_lang.current(0)
         self.combo_lang.bind("<<ComboboxSelected>>", self._on_lang_changed)
         self._translation_enabled_var = tk.BooleanVar(value=False)
@@ -660,119 +719,162 @@ class MeetingRecorderGUI:
             frame_set, text="画面共有を自動追従（Teams / Zoom / ブラウザ）",
             variable=self._share_follow_var, command=self._on_share_follow_toggle)
         self.chk_share_follow.grid(row=7, column=1, padx=10, pady=2, sticky="w")
+        frame_set.columnconfigure(1, weight=1)
 
-        frame_level = ttk.Frame(sidebar, padding=(15, 2))
+        frame_level = ttk.Frame(sidebar, padding=(14, 4))
         self._show_level_var = tk.BooleanVar(value=True)
-        self.chk_level = tk.Checkbutton(
-            frame_level, text="入力レベル:", variable=self._show_level_var,
-            font=("BIZ UDゴシック", 9), command=self._toggle_level_meter)
+        self.chk_level = ttk.Checkbutton(
+            frame_level, text="入力レベル", variable=self._show_level_var,
+            command=self._toggle_level_meter)
         self.chk_level.pack(side="left")
-        self.level_canvas = tk.Canvas(frame_level, height=14, bg="#1f2937",
-            highlightthickness=1, highlightbackground="#374151")
+        self.level_canvas = tk.Canvas(frame_level, height=12, highlightthickness=1)
         self.level_canvas.pack(side="left", fill="x", expand=True, padx=(8, 0))
 
         self._detect_monitors()
 
-        frame_ctrl = ttk.Frame(sidebar, padding=5)
-        frame_ctrl.pack(side="bottom", fill="x", padx=15, pady=4)
+        frame_ctrl = ttk.Frame(sidebar, padding=(6, 4))
+        frame_ctrl.pack(side="bottom", fill="x", padx=10, pady=(2, 8))
         frame_level.pack(side="bottom", fill="x")
         tabs.pack(fill="both", expand=True, padx=10, pady=(8, 4))
 
         row_buttons = ttk.Frame(frame_ctrl)
         row_buttons.pack(fill="x", pady=3)
         self.btn_toggle = tk.Button(
-            row_buttons, text="▶ 会議記録を開始", bg="#10b981", fg="white",
-            font=("BIZ UDゴシック", 12, "bold"), relief="raised", padx=8, pady=8,
+            row_buttons, text="▶ 会議記録を開始",
+            font=("BIZ UDゴシック", 11, "bold"), padx=12, pady=9,
             command=self._toggle_recording)
         self.btn_toggle.pack(side="left", fill="x", expand=True)
 
         self.btn_manual_snap = tk.Button(
-            row_buttons, text="📷 手動キャプチャ", bg="#6366f1", fg="white",
-            font=("BIZ UDゴシック", 10, "bold"), relief="raised", padx=10, pady=8,
+            row_buttons, text="📷 スナップ",
+            font=("BIZ UDゴシック", 9, "bold"), padx=10, pady=9,
             command=self._manual_snapshot, state="disabled")
         self.btn_manual_snap.pack(side="right", padx=(6, 0))
 
         self.btn_marker = tk.Button(
-            row_buttons, text="⭐ マーカー", bg="#f59e0b", fg="white",
-            font=("BIZ UDゴシック", 10, "bold"), relief="raised", padx=10, pady=8,
+            row_buttons, text="⭐ マーカー",
+            font=("BIZ UDゴシック", 9, "bold"), padx=10, pady=9,
             command=self._add_marker, state="disabled")
         self.btn_marker.pack(side="right", padx=(6, 0))
 
         row_post = ttk.Frame(frame_ctrl)
-        row_post.pack(fill="x", pady=(3, 0))
+        row_post.pack(fill="x", pady=(4, 0))
         self.btn_postprocess = tk.Button(
-            row_post, text=self._recording_action_text(), bg="#0ea5e9", fg="white",
-            font=("BIZ UDゴシック", 10, "bold"), relief="raised", padx=10, pady=6,
+            row_post, text=self._recording_action_text(),
+            font=("BIZ UDゴシック", 9, "bold"), padx=10, pady=7,
             command=self._run_recording_action)
         self.btn_postprocess.pack(side="left", fill="x", expand=True)
         self.btn_import_video = tk.Button(
-            row_post, text=self._local_video_action_text(), bg="#8b5cf6", fg="white",
-            font=("BIZ UDゴシック", 10, "bold"), relief="raised", padx=10, pady=6,
+            row_post, text=self._local_video_action_text(),
+            font=("BIZ UDゴシック", 9, "bold"), padx=10, pady=7,
             command=self._run_video_import)
         self.btn_import_video.pack(side="left", padx=(6, 0))
         self.btn_cancel_post = tk.Button(
-            row_post, text="✖ 中断", bg="#ef4444", fg="white",
-            font=("BIZ UDゴシック", 10, "bold"), relief="raised", padx=10, pady=6,
+            row_post, text="✖ 中断",
+            font=("BIZ UDゴシック", 9, "bold"), padx=10, pady=7,
             command=self._cancel_postprocess, state="disabled")
         self.btn_cancel_post.pack(side="right", padx=(6, 0))
 
+        row_quick = ttk.Frame(frame_ctrl)
+        row_quick.pack(fill="x", pady=(5, 0))
         self.btn_open_last_html = ttk.Button(
-            frame_ctrl, text="🌐 直前の議事録HTMLを開く",
+            row_quick, text="🌐 直前の議事録HTMLを開く",
             command=self._open_last_report_html, state="disabled")
-        self.btn_open_last_html.pack(fill="x", pady=(4, 0))
+        self.btn_open_last_html.pack(side="left", fill="x", expand=True)
+        self.btn_quick_summary = ttk.Button(
+            row_quick, text="✨ 直前の議事録をAI要約",
+            command=self._run_quick_ai_summary, state="disabled")
+        self.btn_quick_summary.pack(side="left", padx=(6, 0))
 
         self.var_video_snapshots = tk.BooleanVar(value=True)
         self.chk_video_snapshots = ttk.Checkbutton(
             frame_ctrl, text="動画入力時、画面変化を画像として保存・議事録に表示",
             variable=self.var_video_snapshots)
-        self.chk_video_snapshots.pack(anchor="w", pady=(3, 0))
+        self.chk_video_snapshots.pack(anchor="w", pady=(4, 0))
 
         row_prog = ttk.Frame(frame_ctrl)
         row_prog.pack(fill="x", pady=(4, 0))
         self.progress_post = ttk.Progressbar(row_prog, maximum=1000, value=0)
         self.progress_post.pack(side="left", fill="x", expand=True)
         self.label_progress = ttk.Label(row_prog, text="", width=30, anchor="w",
-            font=("BIZ UDゴシック", 8), foreground="#6b7280")
+            style="Muted.TLabel")
         self.label_progress.pack(side="right", padx=(8, 0))
 
-        self.label_status = ttk.Label(frame_ctrl, text="ステータス: 停止中",
-            font=("BIZ UDゴシック", 10, "bold"), foreground="#6b7280")
-        self.label_status.pack(anchor="w", pady=2)
-
-        frame_log = ttk.LabelFrame(settings_tab, text=" 動作ログ ", padding=5)
-        frame_log.pack(fill="both", expand=True, padx=15, pady=4)
+        # ---- Collapsible Log Drawer ----
+        self._log_drawer = ttk.Frame(settings_tab, padding=(10, 2))
+        self._log_drawer.pack(fill="both", expand=True, pady=(2, 6))
+        log_hdr = ttk.Frame(self._log_drawer)
+        log_hdr.pack(fill="x")
+        self.btn_log_toggle = ttk.Button(
+            log_hdr, text="▸ 動作ログ（0件）", style="Header.TButton",
+            command=self._toggle_log_drawer)
+        self.btn_log_toggle.pack(side="left")
+        self._log_body = ttk.Frame(self._log_drawer)
         self.log_area = scrolledtext.ScrolledText(
-            frame_log, height=5, width=44, font=("Consolas", 9), state="disabled", wrap="word")
-        self.log_area.pack(fill="both", expand=True)
+            self._log_body, height=6, width=44, font=("Consolas", 9),
+            state="disabled", wrap="word", relief="flat", bd=0, padx=8, pady=6)
+        self.log_area.pack(fill="both", expand=True, pady=(4, 0))
+        # Collapsed by default to keep settings uncluttered; expands on click.
 
-        frame_tr = ttk.LabelFrame(transcripts, text=" 原文・文字起こし ", padding=5)
+        # ---- Modernized Transcript Pane ----
+        frame_tr = ttk.LabelFrame(transcripts, text=" 原文・文字起こし ", padding=(8, 6))
         transcripts.add(frame_tr, weight=1)
-        caption_controls = ttk.Frame(frame_tr)
+        caption_controls = ttk.Frame(frame_tr, style="Card.TFrame")
         caption_controls.pack(fill="x", pady=(0, 4))
-        ttk.Label(caption_controls, text="字幕表示").pack(side="left")
+        ttk.Label(caption_controls, text="字幕", style="Card.TLabel").pack(side="left")
         self.combo_caption = ttk.Combobox(
             caption_controls, state="readonly", width=18,
             values=[label for label, _ in CAPTION_MODES])
         self.combo_caption.current(next(i for i, (_, mode) in enumerate(CAPTION_MODES)
                                         if mode == self.REALTIME_CAPTION_MODE))
-        self.combo_caption.pack(side="left", padx=5)
+        self.combo_caption.pack(side="left", padx=(5, 6))
         self.combo_caption.bind("<<ComboboxSelected>>", self._on_caption_mode_change)
+        self.btn_copy_transcript = ttk.Button(
+            caption_controls, text="📋 コピー", style="Header.TButton",
+            command=self._copy_transcript)
+        self.btn_copy_transcript.pack(side="right")
+        ttk.Button(
+            caption_controls, text="A+", width=3, style="Header.TButton",
+            command=lambda: self._adjust_transcript_font(1),
+        ).pack(side="right", padx=(0, 4))
+        ttk.Button(
+            caption_controls, text="A-", width=3, style="Header.TButton",
+            command=lambda: self._adjust_transcript_font(-1),
+        ).pack(side="right", padx=(0, 2))
+
+        search_row = ttk.Frame(frame_tr, style="Card.TFrame")
+        search_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(search_row, text="🔍", style="CardMuted.TLabel").pack(side="left", padx=(0, 4))
+        self._tr_search_var = tk.StringVar()
+        self.entry_tr_search = ttk.Entry(search_row, textvariable=self._tr_search_var)
+        self.entry_tr_search.pack(side="left", fill="x", expand=True)
+        self._tr_search_var.trace_add("write", lambda *_: self._apply_transcript_search())
+        self.label_tr_search_count = ttk.Label(search_row, text="", style="CardMuted.TLabel")
+        self.label_tr_search_count.pack(side="left", padx=(6, 2))
+        ttk.Button(
+            search_row, text="×", width=3, style="Header.TButton",
+            command=lambda: self._tr_search_var.set(""),
+        ).pack(side="right")
+
         self.transcript_area = scrolledtext.ScrolledText(
             frame_tr, height=20, width=32, wrap="word",
-            font=("BIZ UDゴシック", 10), state="disabled")
+            font=("BIZ UDゴシック", self.TRANSCRIPT_FONT_SIZE),
+            state="disabled", relief="flat", bd=0, padx=10, pady=8,
+            spacing1=3, spacing2=2, spacing3=5)
         self.transcript_area.pack(fill="both", expand=True)
-        frame_translation = ttk.LabelFrame(transcripts, text=" 日本語訳・日本語の発言 ", padding=5)
+
+        frame_translation = ttk.LabelFrame(transcripts, text=" 日本語訳・日本語の発言 ", padding=(8, 6))
         transcripts.add(frame_translation, weight=1)
         self._translation_frame = frame_translation
         self.translation_area = scrolledtext.ScrolledText(
             frame_translation, height=20, width=32, wrap="word",
-            font=("BIZ UDゴシック", 10), state="disabled")
+            font=("BIZ UDゴシック", self.TRANSCRIPT_FONT_SIZE),
+            state="disabled", relief="flat", bd=0, padx=10, pady=8,
+            spacing1=3, spacing2=2, spacing3=5)
         self.translation_area.pack(fill="both", expand=True)
-        self.translation_area.tag_config("pending", foreground="#9ca3af")
-        self.translation_area.tag_config("translated", foreground="#047857")
-        self.translation_area.tag_config("unavailable", foreground="#b45309")
         self._set_translation_visible(False)
         self._set_transcript_enabled(False)
+        self._apply_ui_theme(self.UI_THEME, save=False)
 
     # --------------------------------------------------------- Audio device enumeration
 
@@ -1090,15 +1192,51 @@ class MeetingRecorderGUI:
         if len(samples) > 0:
             rms = np.sqrt(np.mean(samples.astype(np.float32) ** 2)) / 32768.0
             self._audio_level = min(1.0, rms * 3.0)
+            if rms > 0.002:
+                self._last_nonzero_audio_ts = time.time()
+
+    def _set_status_badge(self, text, kind="idle"):
+        p = getattr(self, "_palette", get_palette("light"))
+        if kind == "recording":
+            bg, fg = p["badge_rec_bg"], p["badge_rec_fg"]
+        elif kind == "busy":
+            bg, fg = p["badge_warn_bg"], p["badge_warn_fg"]
+        else:
+            bg, fg = p["badge_idle_bg"], p["badge_idle_fg"]
+        if getattr(self, "label_status", None) is not None:
+            self.label_status.config(text=text, bg=bg, fg=fg)
+
+    def _set_silence_warning(self, visible):
+        lbl = getattr(self, "label_silence_warn", None)
+        if lbl is None:
+            return
+        p = getattr(self, "_palette", get_palette("light"))
+        if visible:
+            lbl.config(
+                text="⚠ 音声入力なし（デバイス確認）",
+                bg=p["badge_warn_bg"], fg=p["badge_warn_fg"],
+            )
+            if not lbl.winfo_manager():
+                lbl.pack(side="left", padx=(8, 0))
+        elif lbl.winfo_manager():
+            lbl.pack_forget()
 
     def _tick_elapsed_timer(self):
         if self.is_recording:
-            elapsed = time.time() - self._record_start
+            now = time.time()
+            elapsed = now - self._record_start
             m, s = divmod(int(elapsed), 60)
             h, m = divmod(m, 60)
-            self.label_status.config(
-                text=f"ステータス: 記録中  {h:02d}:{m:02d}:{s:02d}",
-                foreground="#ef4444")
+            self._set_status_badge(f"● 記録中  {h:02d}:{m:02d}:{s:02d}", "recording")
+            silent_for = now - (self._last_nonzero_audio_ts or self._record_start)
+            if elapsed >= 10.0 and silent_for >= 10.0:
+                self._set_silence_warning(True)
+                if not self._silence_warned:
+                    self._silence_warned = True
+                    self._log("[注意] 10秒以上音声入力がありません。音声デバイスの選択やミュートを確認してください。")
+            else:
+                self._set_silence_warning(False)
+                self._silence_warned = False
             self.root.after(500, self._tick_elapsed_timer)
 
     # ------------------------------------------------ Mode change & pre-load
@@ -1476,8 +1614,9 @@ class MeetingRecorderGUI:
         self.btn_postprocess.config(state="disabled", text="⏳ 処理中...")
         self.btn_import_video.config(state="disabled")
         self.btn_cancel_post.config(state="normal", text="✖ 中断")
+        self._refresh_action_button_styles()
         self.progress_post.config(value=0)
-        self.label_status.config(text="ステータス: 議事録生成中...", foreground="#f59e0b")
+        self._set_status_badge("● 議事録生成中...", "busy")
         threading.Thread(target=self._postprocess_worker, args=(folder,), daemon=True).start()
 
     def _run_video_import(self):
@@ -1505,8 +1644,9 @@ class MeetingRecorderGUI:
         self.btn_postprocess.config(state="disabled")
         self.btn_import_video.config(state="disabled", text="⏳ 取込中...")
         self.btn_cancel_post.config(state="normal", text="✖ 中断")
+        self._refresh_action_button_styles()
         self.progress_post.config(value=0)
-        self.label_status.config(text="ステータス: 動画を取込中...", foreground="#8b5cf6")
+        self._set_status_badge("● 動画を取込中...", "busy")
         threading.Thread(target=self._video_import_worker,
                          args=(video_path, lang, capture_scenes), daemon=True).start()
 
@@ -1551,11 +1691,16 @@ class MeetingRecorderGUI:
         self.label_progress.config(text=short)
         self._log(f"[後処理] {msg}")
 
-    def _postprocess_worker(self, folder):
+    def _postprocess_worker(self, folder, backend_override=None):
         result = "失敗"
         try:
-            post_process_folder(folder, progress=self._post_progress,
-                                cancel=self._post_cancel.is_set)
+            if backend_override:
+                with override_app_settings({"postprocess_backend": backend_override}):
+                    post_process_folder(folder, progress=self._post_progress,
+                                        cancel=self._post_cancel.is_set)
+            else:
+                post_process_folder(folder, progress=self._post_progress,
+                                    cancel=self._post_cancel.is_set)
             result = "成功"
         except PostProcessCancelled:
             result = "中断"
@@ -1567,18 +1712,51 @@ class MeetingRecorderGUI:
             self.root.after(0, self._log, f"後処理完了 ({result})")
             self.root.after(0, self._finish_postprocess_ui, result)
 
+    def _run_quick_ai_summary(self):
+        """Summarize the last recording reusing its existing transcript (no re-ASR)."""
+        if self._post_running:
+            messagebox.showinfo("実行中", "現在の処理が終わってから実行してください。", parent=self.root)
+            return
+        folder = self._last_record_dir
+        if not folder or not os.path.isdir(folder):
+            messagebox.showinfo("AI要約", "対象の記録フォルダがありません。", parent=self.root)
+            return
+        if self.SUMMARY_PROVIDER == "none":
+            messagebox.showinfo(
+                "AI要約の設定",
+                "AI要約プロバイダが「なし」になっています。\n"
+                "⚙ 設定 → AI要約（Ollama または Claude API）を選んでから実行してください。",
+                parent=self.root,
+            )
+            return
+        self._post_running = True
+        self._post_cancel.clear()
+        self.btn_postprocess.config(state="disabled", text="⏳ 要約中...")
+        self.btn_import_video.config(state="disabled")
+        self.btn_cancel_post.config(state="normal", text="✖ 中断")
+        self._refresh_action_button_styles()
+        self.progress_post.config(value=0)
+        self._set_status_badge("● AI要約を生成中...", "busy")
+        threading.Thread(
+            target=self._postprocess_worker, args=(folder, "reuse_transcript"), daemon=True
+        ).start()
+
     def _set_last_report_html(self, path):
         if path and os.path.isfile(path):
             self._last_report_html = path
             if getattr(self, "btn_open_last_html", None) is not None:
                 self.btn_open_last_html.config(
                     state="normal",
-                    text=f"🌐 直前の議事録を開く: {os.path.basename(path)}")
+                    text=f"🌐 議事録を開く: {os.path.basename(path)}")
+            if getattr(self, "btn_quick_summary", None) is not None and self._last_record_dir:
+                self.btn_quick_summary.config(state="normal")
         else:
             self._last_report_html = None
             if getattr(self, "btn_open_last_html", None) is not None:
                 self.btn_open_last_html.config(
                     state="disabled", text="🌐 直前の議事録HTMLを開く")
+            if getattr(self, "btn_quick_summary", None) is not None:
+                self.btn_quick_summary.config(state="disabled")
 
     def _open_last_report_html(self):
         path = self._last_report_html
@@ -1622,7 +1800,8 @@ class MeetingRecorderGUI:
         if result != "成功":
             self.progress_post.config(value=0)
         if not self.is_recording and not self.stop_event.is_set():
-            self.label_status.config(text="ステータス: 停止中", foreground="#6b7280")
+            self._set_status_badge("● 待機中", "idle")
+        self._refresh_action_button_styles()
 
     # ------------------------------------------------------- Capture region
 
@@ -2758,8 +2937,146 @@ class MeetingRecorderGUI:
         self._log("設定をデフォルトにリセットしました")
 
     def _set_transcript_enabled(self, on):
+        self._transcript_active = bool(on)
+        p = getattr(self, "_palette", get_palette("light"))
+        bg = p["transcript_on"] if on else p["transcript_off"]
         for area in (self.transcript_area, self.translation_area):
-            area.config(state="disabled", background="#fffef0" if on else "#f3f4f6")
+            area.config(state="disabled", background=bg, foreground=p["fg"])
+
+    def _apply_ui_theme(self, theme, *, save=True):
+        theme = "dark" if str(theme).lower() == "dark" else "light"
+        self.UI_THEME = theme
+        p = apply_ttk_theme(self.root, theme)
+        self._palette = p
+        if getattr(self, "btn_theme", None) is not None:
+            self.btn_theme.config(text="🌙 ダーク" if theme == "light" else "☀ ライト")
+        if getattr(self, "_header_sep", None) is not None:
+            self._header_sep.config(bg=p["border"])
+        if getattr(self, "listbox_audio", None) is not None:
+            self.listbox_audio.config(
+                bg=p["input_bg"], fg=p["fg"],
+                selectbackground=p["select_bg"], selectforeground=p["select_fg"],
+                highlightbackground=p["border"], highlightcolor=p["accent"],
+            )
+        if getattr(self, "level_canvas", None) is not None:
+            self.level_canvas.config(bg=p["meter_bg"], highlightbackground=p["meter_border"])
+        if getattr(self, "log_area", None) is not None:
+            self.log_area.config(bg=p["log_bg"], fg=p["log_fg"], insertbackground=p["log_fg"])
+        if getattr(self, "transcript_area", None) is not None:
+            self._set_transcript_enabled(getattr(self, "_transcript_active", False))
+            self._configure_transcript_tags()
+        if getattr(self, "is_recording", False):
+            self._set_status_badge(self.label_status.cget("text"), "recording")
+        elif getattr(self, "_post_running", False):
+            self._set_status_badge(self.label_status.cget("text"), "busy")
+        else:
+            self._set_status_badge("● 待機中", "idle")
+        self._refresh_action_button_styles()
+        if save:
+            self._save_settings()
+
+    def _toggle_ui_theme(self):
+        next_theme = "dark" if self.UI_THEME == "light" else "light"
+        self._apply_ui_theme(next_theme, save=True)
+        self._log("テーマを切り替えました: " + ("ダーク" if next_theme == "dark" else "ライト"))
+
+    def _refresh_action_button_styles(self):
+        p = getattr(self, "_palette", get_palette("light"))
+        rec_bg, rec_hv = (p["danger"], p["danger_hover"]) if getattr(self, "is_recording", False) else (p["success"], p["success_hover"])
+        pairs = (
+            ("btn_toggle", rec_bg, rec_hv),
+            ("btn_manual_snap", p["indigo"], p["indigo_hover"]),
+            ("btn_marker", p["warning"], p["warning_hover"]),
+            ("btn_postprocess", p["sky"], p["sky_hover"]),
+            ("btn_import_video", p["violet"], p["violet_hover"]),
+            ("btn_cancel_post", p["danger"], p["danger_hover"]),
+        )
+        for attr, bg, hv in pairs:
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                style_flat_button(btn, bg, hv, "#ffffff", p["btn_disabled_bg"], p["btn_disabled_fg"])
+
+    def _configure_transcript_tags(self):
+        p = getattr(self, "_palette", get_palette("light"))
+        sz = getattr(self, "TRANSCRIPT_FONT_SIZE", 10)
+        ta = self.transcript_area
+        ta.config(font=("BIZ UDゴシック", sz), foreground=p["fg"], insertbackground=p["fg"])
+        ta.tag_config("ts", foreground=p["ts_fg"], font=("Consolas", max(8, sz - 1)))
+        ta.tag_config("speaker_self", foreground=p["self_fg"], background=p["self_bg"],
+                      font=("BIZ UDゴシック", max(8, sz - 1), "bold"))
+        ta.tag_config("speaker_other", foreground=p["other_fg"], background=p["other_bg"],
+                      font=("BIZ UDゴシック", max(8, sz - 1), "bold"))
+        ta.tag_config("body", foreground=p["fg"], font=("BIZ UDゴシック", sz))
+        ta.tag_config("partial_stable", foreground=p["partial_stable"],
+                      font=("BIZ UDゴシック", sz, "bold"))
+        ta.tag_config("partial_variable", foreground=p["partial_var"],
+                      font=("BIZ UDゴシック", sz))
+        ta.tag_config("refine", foreground=p["refine_fg"], font=("BIZ UDゴシック", sz))
+        ta.tag_config("search_hit", background=p["search_bg"], foreground=p["search_fg"])
+        tr = self.translation_area
+        tr.config(font=("BIZ UDゴシック", sz), foreground=p["fg"], insertbackground=p["fg"])
+        tr.tag_config("pending", foreground=p["fg_muted"])
+        tr.tag_config("translated", foreground=p["other_fg"])
+        tr.tag_config("unavailable", foreground=p["warning"])
+
+    def _toggle_log_drawer(self):
+        self._log_expanded = not self._log_expanded
+        if self._log_expanded:
+            self._log_body.pack(fill="both", expand=True)
+        else:
+            self._log_body.pack_forget()
+        self._update_log_drawer_label()
+
+    def _update_log_drawer_label(self):
+        btn = getattr(self, "btn_log_toggle", None)
+        if btn is not None:
+            arrow = "▾" if self._log_expanded else "▸"
+            btn.config(text=f"{arrow} 動作ログ（{self._log_count}件）")
+
+    def _adjust_transcript_font(self, delta):
+        self.TRANSCRIPT_FONT_SIZE = max(8, min(18, self.TRANSCRIPT_FONT_SIZE + delta))
+        self._configure_transcript_tags()
+        self._save_settings()
+
+    def _copy_transcript(self):
+        text = self.transcript_area.get("1.0", tk.END).strip()
+        if not text:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        btn = getattr(self, "btn_copy_transcript", None)
+        if btn is not None:
+            btn.config(text="✓ コピー済")
+            self.root.after(1500, lambda: btn.winfo_exists() and btn.config(text="📋 コピー"))
+
+    def _apply_transcript_search(self):
+        ta = getattr(self, "transcript_area", None)
+        if ta is None:
+            return
+        ta.tag_remove("search_hit", "1.0", tk.END)
+        query = (self._tr_search_var.get() if hasattr(self, "_tr_search_var") else "").strip()
+        lbl = getattr(self, "label_tr_search_count", None)
+        if not query:
+            if lbl is not None:
+                lbl.config(text="")
+            return
+        count = 0
+        start = "1.0"
+        first_pos = None
+        while True:
+            pos = ta.search(query, start, stopindex=tk.END, nocase=True)
+            if not pos:
+                break
+            end = f"{pos}+{len(query)}c"
+            ta.tag_add("search_hit", pos, end)
+            if first_pos is None:
+                first_pos = pos
+            count += 1
+            start = end
+        if first_pos is not None:
+            ta.see(first_pos)
+        if lbl is not None:
+            lbl.config(text=f"{count}件")
 
     def _reset_transcript_panes(self):
         """Clear previous meeting captions before starting a new recording."""
@@ -2768,6 +3085,8 @@ class MeetingRecorderGUI:
             area.config(state="normal")
             area.delete("1.0", tk.END)
             area.config(state="disabled")
+        if hasattr(self, "label_tr_search_count"):
+            self.label_tr_search_count.config(text="")
 
     # -------------------------------------------------------- Language segment log
 
@@ -2981,6 +3300,8 @@ class MeetingRecorderGUI:
             f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {text}\n")
         self.log_area.see(tk.END)
         self.log_area.config(state="disabled")
+        self._log_count = getattr(self, "_log_count", 0) + 1
+        self._update_log_drawer_label()
 
     def _on_caption_mode_change(self, event):
         self.REALTIME_CAPTION_MODE = CAPTION_MODES[self.combo_caption.current()][1]
@@ -3005,9 +3326,16 @@ class MeetingRecorderGUI:
         if self.REALTIME_CAPTION_MODE != "partial_only":
             self.transcript_area.config(state="normal")
             self._clear_partial_transcript(speaker)
-            self.transcript_area.insert(tk.END, prefix + text + "\n")
+            self.transcript_area.insert(tk.END, f"[{ts}]", "ts")
+            if speaker:
+                spk_tag = "speaker_self" if speaker == ROLE_SELF else "speaker_other"
+                self.transcript_area.insert(tk.END, " ", "body")
+                self.transcript_area.insert(tk.END, f"[{speaker}]", spk_tag)
+            self.transcript_area.insert(tk.END, f" {text}\n", "body")
             self.transcript_area.see(tk.END)
             self.transcript_area.config(state="disabled")
+            if hasattr(self, "_tr_search_var") and self._tr_search_var.get().strip():
+                self._apply_transcript_search()
         if row_id and show_translation:
             if language == "en":
                 right_text = "翻訳中…" if translation_pending else "英語の翻訳はOFFです"
@@ -3134,15 +3462,19 @@ class MeetingRecorderGUI:
             self._queue_overflow_count = 0
             self._audio_stop_time = None
             self._record_start = time.time()
+            self._last_nonzero_audio_ts = self._record_start
+            self._silence_warned = False
+            self._set_silence_warning(False)
             self._recording_mon_idx = self.combo_monitor.current()
             with mss.MSS() as sct:
                 self._recording_rect = self._capture_rect(sct)
             self._marker_count = 0
-            self.btn_toggle.config(text="■ 記録を停止して保存", bg="#ef4444")
+            self.btn_toggle.config(text="■ 記録を停止して保存")
             self.btn_manual_snap.config(state="normal")
             self.btn_marker.config(state="normal")
             self.btn_apply_audio.config(state="normal")
             self.btn_switch_target.config(state="normal", text="🔀 前面へ切替")
+            self._refresh_action_button_styles()
             self._start_hotkey()
             self._start_share_follow()
             self.combo_monitor.config(state="disabled")
@@ -3165,7 +3497,9 @@ class MeetingRecorderGUI:
             self.btn_marker.config(state="disabled")
             self.btn_apply_audio.config(state="disabled")
             self.btn_switch_target.config(state="disabled", text="🔀 前面へ切替")
-            self.label_status.config(text="ステータス: 保存処理中...", foreground="#f59e0b")
+            self._set_silence_warning(False)
+            self._set_status_badge("● 保存処理中...", "busy")
+            self._refresh_action_button_styles()
             threading.Thread(target=self._async_cleanup, daemon=True).start()
 
     def close(self):
@@ -3195,13 +3529,15 @@ class MeetingRecorderGUI:
         self._queue_overflow_count = 0
         self._recording_dir = None
         self._stop_hotkey()
-        self.btn_toggle.config(text="▶ 会議記録を開始", bg="#10b981", state="normal")
+        self.btn_toggle.config(text="▶ 会議記録を開始", state="normal")
         self.btn_manual_snap.config(state="disabled")
         self.btn_marker.config(state="disabled")
         self.btn_apply_audio.config(state="disabled")
         self.btn_switch_target.config(state="disabled", text="🔀 前面へ切替")
         self._audio_reconfig_queue = None
-        self.label_status.config(text="ステータス: 停止中", foreground="#6b7280")
+        self._set_silence_warning(False)
+        self._set_status_badge("● 待機中", "idle")
+        self._refresh_action_button_styles()
         for w in (self.combo_monitor, self.combo_mode):
             w.config(state="readonly")
         self.listbox_audio.config(state="normal")

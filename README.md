@@ -382,6 +382,8 @@ pipenv run python src/main.py --import-video "D:\Videos\meeting.mp4" --video-sna
 | `marker_hotkey` | `ctrl+shift+m` | マーカーのグローバルホットキー |
 | `share_switch_hotkey` | `ctrl+shift+s` | 録音中に前面ウィンドウ（資料等）と元の対象を切替えるグローバルホットキー（空欄で無効） |
 | `share_follow_enabled` | `true` | Teams / Zoom / ブラウザの画面共有を検知してキャプチャ対象を自動追従 |
+| `ui_theme` | `light` | GUI テーマ（`light` / `dark`、ヘッダーのテーマボタンで即時切替） |
+| `transcript_font_size` | `10` | 文字起こし欄のフォントサイズ（8〜18、右欄の `A-` / `A+` で調整） |
 | `summary_provider` | `none` | `none` / `ollama` / `claude` |
 | `summary_model` | （空） | 空なら各プロバイダの既定 |
 | `ollama_url` | `http://localhost:11434` | Ollama のエンドポイント |
