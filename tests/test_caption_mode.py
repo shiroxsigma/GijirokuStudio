@@ -112,6 +112,19 @@ class CaptionModeDisplayTests(unittest.TestCase):
         self.assertIn("final_only", modes)
         self.assertIn("非表示", modes["partial_only"])
 
+    def test_reset_transcript_panes_clears_previous_meeting_text(self):
+        gui = self.gui
+        gui.REALTIME_CAPTION_MODE = "final_only"
+        gui._log_transcript("前の会議の発言", speaker="相手", row_id="row_1", timestamp="10:00:00")
+        self.assertIn("前の会議の発言", gui.transcript_area.get("1.0", "end"))
+        self.assertIn("前の会議の発言", gui.translation_area.get("1.0", "end"))
+        gui._transcript_row_counter = 5
+
+        gui._reset_transcript_panes()
+        self.assertEqual(gui.transcript_area.get("1.0", "end").strip(), "")
+        self.assertEqual(gui.translation_area.get("1.0", "end").strip(), "")
+        self.assertEqual(gui._transcript_row_counter, 0)
+
 
 class CaptionModeBacklogTests(unittest.TestCase):
     def test_explicit_modes_remain_in_effect_as_backlog_changes(self):

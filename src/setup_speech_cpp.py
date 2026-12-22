@@ -112,8 +112,8 @@ def extract_speech_dll_bundle(zip_path: Path, bin_dir: Path) -> None:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--quant", choices=tuple(HAAS_GGUF_FILES), default="q8_0",
-        help="Haas-ja v1.5 GGUF の量子化形式（既定: q8_0 / 約684MB）",
+        "--quant", choices=tuple(HAAS_GGUF_FILES), default="q4_k",
+        help="Haas-ja v1.5 GGUF の量子化形式（既定: q4_k / 約379MB）",
     )
     parser.add_argument("--device", default="auto",
                         help="検証に使うデバイス（auto / igpu / cpu / Vulkan0 等）")

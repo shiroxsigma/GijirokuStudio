@@ -23,9 +23,10 @@ if not exist "src\main.py" goto failed
 if not exist "src\setup_fast_asr.py" goto failed
 if not exist "src\setup_translation.py" goto failed
 if not exist "src\setup_haas_asr.py" goto failed
+if not exist "src\setup_speech_cpp.py" goto failed
 if not exist "src\setup_ffmpeg.py" goto failed
 
-echo [1/6] Python 3.14 を確認
+echo [1/7] Python 3.14 を確認
 set "SETUP_STEP=Python・Pipenvの確認"
 py -3.14 -c "import sys, struct; sys.exit(0 if sys.version_info[:2] == (3, 14) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
 if not errorlevel 1 goto use_launcher
@@ -46,7 +47,7 @@ goto ensure_pipenv
 if errorlevel 1 goto python_invalid
 
 :ensure_pipenv
-echo [2/6] FFmpeg を準備
+echo [2/7] FFmpeg を準備
 set "SETUP_STEP=FFmpegの導入"
 %SETUP_HOST% "src\setup_ffmpeg.py"
 if errorlevel 1 goto failed
@@ -57,24 +58,29 @@ if not errorlevel 1 goto sync_dependencies
 if errorlevel 1 goto failed
 
 :sync_dependencies
-echo [3/6] Pipfile.lockから実行用ライブラリを導入
+echo [3/7] Pipfile.lockから実行用ライブラリを導入
 set "SETUP_STEP=Pipenvでの仮想環境・実行用ライブラリの導入"
 %SETUP_HOST% -m pipenv sync --python 3.14 --categories "default local preview"
 if errorlevel 1 goto failed
 "%SETUP_PYTHON%" -c "import sys, struct; sys.exit(0 if sys.version_info[:2] == (3, 14) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
 if errorlevel 1 goto python_invalid
 
-echo [4/6] 日英文字起こしモデルを導入
+echo [4/7] 日英文字起こしモデルを導入
 set "SETUP_STEP=日英文字起こしモデルの導入"
 %SETUP_HOST% -m pipenv run python "src\setup_fast_asr.py"
 if errorlevel 1 goto failed
 
-echo [5/6] 省電力の英日翻訳モデルを導入
+echo [5/7] 省電力の英日翻訳モデルを導入
 set "SETUP_STEP=英日翻訳モデルの導入"
 %SETUP_HOST% -m pipenv run python "src\setup_translation.py" --model elan-tiny
 if errorlevel 1 goto failed
 
-echo [6/6] 高精度日本語文字起こしモデル（Haas 4bit）を導入
+echo [6/7] 高精度日本語文字起こし（speech.cpp Vulkan/CPU + Haas Q4_K）を導入
+set "SETUP_STEP=speech.cpp・Haasモデルの導入"
+%SETUP_HOST% -m pipenv run python "src\setup_speech_cpp.py" --quant q4_k
+if errorlevel 1 goto failed
+
+echo [7/7] 高精度日本語文字起こし（ONNX 4bit フォールバック）を導入
 set "SETUP_STEP=Haas日本語文字起こしモデルの導入"
 %SETUP_HOST% -m pipenv run python "src\setup_haas_asr.py"
 if errorlevel 1 goto failed

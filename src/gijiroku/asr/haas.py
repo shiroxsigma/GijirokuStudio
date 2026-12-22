@@ -36,6 +36,38 @@ def any_haas_installed(models_dir: str) -> bool:
     return speech_cpp_installed(models_dir) or haas_installed(models_dir)
 
 
+def describe_haas_runtime(models_dir: str, device_pref: str = "auto") -> str:
+    """Human-readable summary of the active Haas backend and device for GUI display."""
+    from .speech_cpp import (
+        list_speech_cpp_devices, select_speech_cpp_device,
+        speech_cpp_dir, speech_cpp_installed, speech_cpp_model_path,
+    )
+    if speech_cpp_installed(models_dir):
+        model_name = os.path.basename(speech_cpp_model_path(models_dir))
+        quant = ""
+        manifest = os.path.join(speech_cpp_dir(models_dir), "installation.json")
+        if os.path.isfile(manifest):
+            try:
+                import json
+                with open(manifest, "r", encoding="utf-8") as f:
+                    info = json.load(f)
+                quant = str(info.get("model_quant", "")).upper()
+            except Exception:
+                quant = ""
+        model_label = quant or model_name
+        try:
+            devices = list_speech_cpp_devices(models_dir)
+            chosen = select_speech_cpp_device(devices, device_pref)
+            desc = next((d["description"] for d in devices if d["name"] == chosen), "")
+            dev_text = f"{chosen} ({desc})" if desc and desc != chosen else chosen
+        except Exception as exc:
+            dev_text = f"検出エラー: {exc}"
+        return f"現在のHaas: speech.cpp ({model_label}) / {dev_text}"
+    if haas_installed(models_dir):
+        return "現在のHaas: ONNX 4bit (CPU)（Vulkan高速化: python src/setup_speech_cpp.py）"
+    return "現在のHaas: 未導入（python src/setup_speech_cpp.py を実行）"
+
+
 def create_haas_asr(models_dir: str, *, threads: int = 4, mode: str = "intended",
                     device: str = "auto", keywords: str = "",
                     haas_dir: str = ""):

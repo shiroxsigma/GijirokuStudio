@@ -24,18 +24,19 @@ import imagehash
 import sounddevice as sd
 import pyaudiowpatch as pyaudio
 
-from .paths import (BASE_DIR, SRC_DIR, FFMPEG_PATH, SETTINGS_PATH, MODELS_DIR,
-                    ROLE_SELF, ROLE_OTHER, ROLE_TRACK_SELF, ROLE_TRACK_OTHER,
+from .paths import (BASE_DIR, SRC_DIR, FFMPEG_PATH, SETTINGS_PATH, GLOSSARY_PATH,
+                    MODELS_DIR, ROLE_SELF, ROLE_OTHER, ROLE_TRACK_SELF, ROLE_TRACK_OTHER,
                     sanitize_name, clean_window_meeting_name, find_report_file)
 from .audio.clock import CaptureClock, CapturePacket
 from .audio.microphone import MicrophoneGate
 from .audio.pipeline import (TimelineSource, RecordingProcessor,
                         RATE as AUDIO_RATE, FRAMES as AUDIO_FRAMES)
 from .asr.backlog import AudioBacklogQueue
+from .asr.haas import describe_haas_runtime
 from .asr.realtime import PartialLeakageGuard, remove_cross_role_duplicates
 from .asr.speech_cpp import HAAS_DEVICES, format_haas_keywords
 from .asr.whisper import load_whisper_model
-from .settings import load_glossary
+from .settings import load_glossary, save_glossary
 from .network import (
     NETWORK_MODES, NetworkConfigError, apply_network_settings,
     default_network_settings, normalize_network_settings,
@@ -520,6 +521,8 @@ class MeetingRecorderGUI:
         menubar = tk.Menu(self.root)
         menu_settings = tk.Menu(menubar, tearoff=0)
         menu_settings.add_command(label="設定を開く...", command=self._open_settings_dialog)
+        menu_settings.add_command(label="用語辞書（固有名詞・読み）を編集...",
+                                  command=self._open_glossary_dialog)
         menu_settings.add_command(label="動作モード・サーバー接続...", command=self._open_server_settings)
         menu_settings.add_command(label="通信・プロキシ設定...", command=self._open_network_settings)
         menu_settings.add_separator()
@@ -2326,12 +2329,23 @@ class MeetingRecorderGUI:
         combo_haas_dev.grid(row=11, column=1, columnspan=2, padx=(10, 0), pady=4)
         combo_haas_dev.current(current_haas_dev)
 
+        lbl_haas_status = ttk.Label(
+            frame, text=describe_haas_runtime(MODELS_DIR, self.HAAS_DEVICE),
+            font=("BIZ UDゴシック", 8), foreground="#0f766e", wraplength=440)
+        lbl_haas_status.grid(row=12, column=0, columnspan=3, sticky="w", pady=(0, 4))
+
+        def _refresh_haas_status(_event=None):
+            dev = HAAS_DEVICES[combo_haas_dev.current()][1]
+            lbl_haas_status.config(text=describe_haas_runtime(MODELS_DIR, dev))
+
+        combo_haas_dev.bind("<<ComboboxSelected>>", _refresh_haas_status)
+
         ttk.Label(frame, text="Whisper 実行デバイス:").grid(
-            row=12, column=0, sticky="w", pady=4)
+            row=13, column=0, sticky="w", pady=4)
         device_var = tk.StringVar(value=self.WHISPER_DEVICE)
         ttk.Combobox(frame, width=32, state="readonly", textvariable=device_var,
                      values=("cpu", "cuda")).grid(
-                         row=12, column=1, columnspan=2, padx=(10, 0), pady=4)
+                         row=13, column=1, columnspan=2, padx=(10, 0), pady=4)
 
         translation_frame = ttk.LabelFrame(dlg, text=" 英語 → 日本語の字幕翻訳 ", padding=10)
         translation_frame.pack(padx=15, pady=(0, 10), fill="x")
@@ -2430,6 +2444,153 @@ class MeetingRecorderGUI:
         y = self.root.winfo_y() + (self.root.winfo_height() - dlg.winfo_height()) // 2
         dlg.geometry(f"+{x}+{y}")
 
+    def _open_glossary_dialog(self):
+        """Modal editor for glossary.csv (proper nouns, readings, aliases)."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("用語辞書（固有名詞・読み）の編集")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.minsize(640, 440)
+
+        note = ttk.Label(
+            dlg,
+            text="※ 表記と読みを登録すると Haas (speech.cpp) の推論時カスタム語彙と認識後置換の両方に反映されます（次の録音・後処理から有効）。",
+            font=("BIZ UDゴシック", 8), foreground="#4b5563", wraplength=600,
+        )
+        note.pack(anchor="w", padx=14, pady=(10, 6))
+
+        table_frame = ttk.Frame(dlg)
+        table_frame.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        cols = ("form", "reading", "aliases")
+        tree = ttk.Treeview(table_frame, columns=cols, show="headings", selectmode="browse")
+        tree.heading("form", text="表記（正規形）")
+        tree.heading("reading", text="読み（カタカナ等）")
+        tree.heading("aliases", text="別表記・誤認識パターン（カンマ区切り）")
+        tree.column("form", width=180)
+        tree.column("reading", width=160)
+        tree.column("aliases", width=260)
+        scroll = ttk.Scrollbar(table_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        for term in load_glossary():
+            tree.insert("", tk.END, values=(
+                term.get("form", ""),
+                term.get("reading", ""),
+                ", ".join(term.get("aliases", [])),
+            ))
+
+        form_frame = ttk.LabelFrame(dlg, text=" 項目の追加・編集 ", padding=8)
+        form_frame.pack(fill="x", padx=14, pady=(0, 8))
+        var_form = tk.StringVar()
+        var_reading = tk.StringVar()
+        var_aliases = tk.StringVar()
+
+        ttk.Label(form_frame, text="表記:").grid(row=0, column=0, sticky="w", pady=2)
+        entry_form = ttk.Entry(form_frame, textvariable=var_form, width=22)
+        entry_form.grid(row=0, column=1, sticky="ew", padx=(4, 10), pady=2)
+        ttk.Label(form_frame, text="読み:").grid(row=0, column=2, sticky="w", pady=2)
+        ttk.Entry(form_frame, textvariable=var_reading, width=22).grid(
+            row=0, column=3, sticky="ew", padx=(4, 0), pady=2)
+        ttk.Label(form_frame, text="別表記:").grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Entry(form_frame, textvariable=var_aliases).grid(
+            row=1, column=1, columnspan=3, sticky="ew", padx=(4, 0), pady=2)
+        form_frame.columnconfigure(1, weight=1)
+        form_frame.columnconfigure(3, weight=1)
+
+        def _on_select(_event=None):
+            sel = tree.selection()
+            if not sel:
+                return
+            vals = tree.item(sel[0], "values")
+            var_form.set(vals[0] if len(vals) > 0 else "")
+            var_reading.set(vals[1] if len(vals) > 1 else "")
+            var_aliases.set(vals[2] if len(vals) > 2 else "")
+
+        tree.bind("<<TreeviewSelect>>", _on_select)
+
+        def _parse_aliases(raw):
+            return [a.strip() for a in re.split(r"[,、]", raw or "") if a.strip()]
+
+        def _upsert():
+            form = var_form.get().strip()
+            if not form:
+                messagebox.showwarning("用語辞書", "表記（正規形）を入力してください。", parent=dlg)
+                entry_form.focus_set()
+                return
+            reading = var_reading.get().strip()
+            aliases_str = ", ".join(_parse_aliases(var_aliases.get()))
+            existing = next(
+                (iid for iid in tree.get_children()
+                 if tree.item(iid, "values")[0] == form),
+                None,
+            )
+            sel = tree.selection()
+            target = existing or (sel[0] if sel and tree.item(sel[0], "values")[0] == form else None)
+            if target is not None:
+                tree.item(target, values=(form, reading, aliases_str))
+                tree.selection_set(target)
+            else:
+                iid = tree.insert("", tk.END, values=(form, reading, aliases_str))
+                tree.selection_set(iid)
+                tree.see(iid)
+            var_form.set("")
+            var_reading.set("")
+            var_aliases.set("")
+
+        def _delete():
+            for iid in tree.selection():
+                tree.delete(iid)
+
+        def _open_csv():
+            if not os.path.exists(GLOSSARY_PATH):
+                save_glossary(load_glossary())
+            try:
+                os.startfile(GLOSSARY_PATH)
+            except Exception as exc:
+                messagebox.showerror("用語辞書", f"CSVを開けませんでした: {exc}", parent=dlg)
+
+        edit_btns = ttk.Frame(form_frame)
+        edit_btns.grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        ttk.Button(edit_btns, text="追加 / 更新", command=_upsert).pack(side="left")
+        ttk.Button(edit_btns, text="選択行を削除", command=_delete).pack(side="left", padx=(6, 0))
+        ttk.Button(edit_btns, text="glossary.csv を直接開く", command=_open_csv).pack(
+            side="left", padx=(12, 0))
+
+        def _save():
+            items = []
+            for iid in tree.get_children():
+                vals = tree.item(iid, "values")
+                form = (vals[0] if len(vals) > 0 else "").strip()
+                if not form:
+                    continue
+                items.append({
+                    "form": form,
+                    "reading": (vals[1] if len(vals) > 1 else "").strip(),
+                    "aliases": _parse_aliases(vals[2] if len(vals) > 2 else ""),
+                })
+            try:
+                saved = save_glossary(items)
+            except Exception as exc:
+                messagebox.showerror("用語辞書", f"保存に失敗しました: {exc}", parent=dlg)
+                return
+            self._preloaded_transcriber = None
+            self._log(f"用語辞書を保存しました（{len(saved)}件）")
+            dlg.destroy()
+
+        btn_row = ttk.Frame(dlg)
+        btn_row.pack(padx=14, pady=(0, 12))
+        tk.Button(btn_row, text="  保存  ", command=_save,
+                  font=("BIZ UDゴシック", 10)).pack(side="left", padx=8)
+        tk.Button(btn_row, text="キャンセル", command=dlg.destroy,
+                  font=("BIZ UDゴシック", 10)).pack(side="left", padx=8)
+
+        dlg.update_idletasks()
+        x = self.root.winfo_x() + max(0, (self.root.winfo_width() - dlg.winfo_width()) // 2)
+        y = self.root.winfo_y() + max(0, (self.root.winfo_height() - dlg.winfo_height()) // 2)
+        dlg.geometry(f"+{x}+{y}")
+
     def _reset_settings(self):
         self.DHASH_THRESHOLD = 10
         self.AUDIO_GAIN = 1.0
@@ -2440,6 +2601,14 @@ class MeetingRecorderGUI:
     def _set_transcript_enabled(self, on):
         for area in (self.transcript_area, self.translation_area):
             area.config(state="disabled", background="#fffef0" if on else "#f3f4f6")
+
+    def _reset_transcript_panes(self):
+        """Clear previous meeting captions before starting a new recording."""
+        self._transcript_row_counter = 0
+        for area in (self.transcript_area, self.translation_area):
+            area.config(state="normal")
+            area.delete("1.0", tk.END)
+            area.config(state="disabled")
 
     # -------------------------------------------------------- Language segment log
 
@@ -2690,6 +2859,7 @@ class MeetingRecorderGUI:
             self.preview.pick_button.configure(state="disabled")
             self.pick_record_button.configure(state="disabled")
             self._meeting_name = self.entry_meeting.get().strip()
+            self._reset_transcript_panes()
             self.is_recording = True
             self.stop_event.clear()
             self._pcm_written = 0
@@ -3676,6 +3846,7 @@ class MeetingRecorderGUI:
                         self.HAAS_MODE, self.HAAS_MODE)
                     first = next(iter(sessions), None)
                     engine_label = getattr(getattr(first, "haas", None), "backend_label", "")
+                    self._last_haas_backend_label = engine_label
                     suffix = f" / {engine_label}" if engine_label else ""
                     self.root.after(0, self._log,
                         f"Haasリアルタイム: 確定字幕のみ高精度モード（{mode_label}{suffix}）")
@@ -4104,6 +4275,9 @@ class MeetingRecorderGUI:
 
     def _realtime_engine_label(self, realtime_backend):
         if realtime_backend == "haas_ja":
+            backend_tag = getattr(self, "_last_haas_backend_label", "")
+            if backend_tag:
+                return f"リアルタイム Haas-ja v1.5 [{backend_tag}] (日本語) / Parakeet (英語)"
             return "リアルタイム Haas-ja v1.5 (日本語) / Parakeet (英語)"
         if realtime_backend == "fast_ja_en":
             if getattr(self, "HAAS_REFINE", False):

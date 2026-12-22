@@ -83,7 +83,7 @@ Pipenvでの `.venv` の作成、`Pipfile.lock` の `default`・`local` に固�
 #### 1. speech.cpp 組み込み版（推奨・Vulkan GPU / CPU 対応・カスタム語彙対応）
 
 `python src/setup_speech_cpp.py` は [nyosegawa/speech.cpp](https://github.com/nyosegawa/speech.cpp)（Windows x64 Vulkan 版の `speech.dll` 一式）と
-[sakasegawa/Haas-ja-v1.5-GGUF](https://huggingface.co/sakasegawa/Haas-ja-v1.5-GGUF)（`Q8_0` 約 684MB、SHA-256 検証済み）を `models/fast_ja_en/speech_cpp/` に導入します。
+[sakasegawa/Haas-ja-v1.5-GGUF](https://huggingface.co/sakasegawa/Haas-ja-v1.5-GGUF)（既定 `Q4_K` 約 379MB、SHA-256 検証済み）を `models/fast_ja_en/speech_cpp/` に導入します。
 GijirokuStudio から `ctypes` でインプロセス呼び出しするため外部サーバーは不要で、以下が有効になります。
 
 - **Vulkan（GPU / 内蔵 GPU）アクセラレーション**（CPU 負荷を抑えて高速推論、非対応時は自動で CPU へフォールバック）
@@ -107,10 +107,10 @@ GijirokuStudio から `ctypes` でインプロセス呼び出しするため外�
   高速な ReazonSpeech、発話の切れ目の清書だけを Haas で置き換えます。
 
 ```powershell
-# 推奨: speech.cpp 組み込み版（Vulkan GPU / CPU・カスタム語彙対応）
+# 推奨: speech.cpp 組み込み版（既定 Q4_K 約379MB・Vulkan GPU / CPU・カスタム語彙対応）
 python src/setup_speech_cpp.py
-# 軽量な Q4_K（約379MB）を選ぶ場合
-python src/setup_speech_cpp.py --quant q4_k
+# さらに高精度な Q8_0（約684MB）を選ぶ場合
+python src/setup_speech_cpp.py --quant q8_0 --force
 ```
 
 手動で導入する場合:

@@ -7,7 +7,7 @@ import zipfile
 
 import numpy as np
 
-from gijiroku.asr.haas import any_haas_installed, create_haas_asr
+from gijiroku.asr.haas import any_haas_installed, create_haas_asr, describe_haas_runtime
 from gijiroku.asr.speech_cpp import (
     SPEECH_CPP_BIN_SUBDIR,
     SPEECH_CPP_LIB_NAME,
@@ -106,6 +106,57 @@ class SpeechCppHelperTests(unittest.TestCase):
             self.assertTrue((out_dir / "ggml-vulkan.dll").is_file())
             self.assertTrue((out_dir / "speech.h").is_file())
             self.assertFalse((out_dir / "ignore.obj").exists())
+
+    def test_describe_haas_runtime_reports_speech_cpp_onnx_or_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("未導入", describe_haas_runtime(tmp, "auto"))
+
+            onnx_dir = Path(tmp) / "haas-ja-v1.5-q4-onnx"
+            onnx_dir.mkdir()
+            for fname in ("haas_encoder.onnx", "haas_decoder.npz", "tokenizer.model"):
+                (onnx_dir / fname).write_bytes(b"x")
+            self.assertIn("ONNX 4bit (CPU)", describe_haas_runtime(tmp, "auto"))
+
+            scpp_dir = Path(speech_cpp_dir(tmp))
+            (scpp_dir / SPEECH_CPP_BIN_SUBDIR).mkdir(parents=True)
+            (scpp_dir / SPEECH_CPP_BIN_SUBDIR / SPEECH_CPP_LIB_NAME).write_bytes(b"dll")
+            (scpp_dir / "Haas-629M-ja-v1.5-Q4_K.gguf").write_bytes(b"gguf")
+            (scpp_dir / "installation.json").write_text('{"model_quant": "q4_k"}', encoding="utf-8")
+
+            fake_devs = [
+                {"name": "Vulkan0", "description": "Intel Iris Xe", "kind": "igpu"},
+                {"name": "Vulkan1", "description": "RTX 3050 Ti", "kind": "gpu"},
+                {"name": "CPU", "description": "Core i7", "kind": "cpu"},
+            ]
+            with patch("gijiroku.asr.speech_cpp.list_speech_cpp_devices", return_value=fake_devs):
+                self.assertIn("speech.cpp (Q4_K) / Vulkan1 (RTX 3050 Ti)",
+                              describe_haas_runtime(tmp, "auto"))
+                self.assertIn("speech.cpp (Q4_K) / Vulkan0 (Intel Iris Xe)",
+                              describe_haas_runtime(tmp, "igpu"))
+                self.assertIn("speech.cpp (Q4_K) / CPU (Core i7)",
+                              describe_haas_runtime(tmp, "cpu"))
+
+    def test_save_and_load_glossary_roundtrip(self):
+        from gijiroku import settings as gsettings
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "glossary.csv"
+            with patch.object(gsettings, "GLOSSARY_PATH", str(csv_path)):
+                saved = gsettings.save_glossary([
+                    {"form": "Haas", "reading": "ハース", "aliases": ["ハアス", "Haas"]},
+                    {"form": "GijirokuStudio", "reading": "ギジロクスタジオ", "aliases": ["議事録スタジオ"]},
+                    {"form": "Haas", "reading": "重複", "aliases": []},
+                    {"form": "", "reading": "無視", "aliases": []},
+                ])
+                self.assertEqual(len(saved), 2)
+                loaded = gsettings.load_glossary()
+                self.assertEqual(loaded, [
+                    {"form": "Haas", "reading": "ハース", "aliases": ["ハアス"]},
+                    {"form": "GijirokuStudio", "reading": "ギジロクスタジオ", "aliases": ["議事録スタジオ"]},
+                ])
+                self.assertEqual(
+                    format_haas_keywords(loaded),
+                    "Haas=ハース,ハアス\nGijirokuStudio=ギジロクスタジオ,議事録スタジオ",
+                )
 
 
 @unittest.skipUnless(speech_cpp_installed(MODELS_DIR), "speech.cpp 未導入 (python src/setup_speech_cpp.py)")

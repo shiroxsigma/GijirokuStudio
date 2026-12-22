@@ -59,3 +59,35 @@ def load_glossary():
     except Exception as e:
         print(f"[用語辞書読み込み警告] {e}")
     return terms
+
+
+def save_glossary(terms, path=None):
+    """Persist glossary entries to glossary.csv (UTF-8 with BOM for Excel)."""
+    import csv
+    target = path or GLOSSARY_PATH
+    cleaned = []
+    seen = set()
+    for term in terms or ():
+        form = str(term.get("form", "")).strip()
+        if not form or form in seen:
+            continue
+        seen.add(form)
+        reading = str(term.get("reading", "")).strip()
+        aliases = []
+        for a in term.get("aliases", ()) or ():
+            s = str(a).strip()
+            if s and s != form and s not in aliases:
+                aliases.append(s)
+        cleaned.append({"form": form, "reading": reading, "aliases": aliases})
+
+    parent = os.path.dirname(os.path.abspath(target))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{target}.tmp"
+    with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["正規形", "読み", "別表記1", "別表記2"])
+        for item in cleaned:
+            writer.writerow([item["form"], item["reading"], *item["aliases"]])
+    os.replace(tmp, target)
+    return cleaned
