@@ -1,0 +1,4 @@
+# cmd.exe misreads LF-only batch files that contain UTF-8 text.
+# Store them byte-for-byte as CRLF so clones, ZIPs and raw downloads all work.
+*.bat -text
+*.cmd -text
