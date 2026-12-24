@@ -768,6 +768,11 @@ class MeetingRecorderGUI:
         frame_set.columnconfigure(1, weight=1)
 
         frame_level = ttk.Frame(sidebar, padding=(14, 4))
+        # Same variable as the settings tab, so both checkboxes always agree.
+        self.chk_microphone_main = ttk.Checkbutton(
+            frame_level, text="🎤 マイクを録音",
+            variable=self._record_microphone_var, command=self._on_microphone_toggle)
+        self.chk_microphone_main.pack(side="left", padx=(0, 16))
         self._show_level_var = tk.BooleanVar(value=True)
         self.chk_level = ttk.Checkbutton(
             frame_level, text="入力レベル", variable=self._show_level_var,
