@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import json
 import os
-from .paths import SETTINGS_PATH, GLOSSARY_PATH
+from .paths import BASE_DIR, SETTINGS_PATH, GLOSSARY_PATH
 
 
 _app_settings_override = ContextVar("app_settings_override", default=None)
@@ -33,6 +33,11 @@ def load_app_settings():
     except Exception as e:
         print(f"[設定読み込み警告] {e}")
         return {}
+
+
+def default_output_dir():
+    """Folder that receives new recordings (the project folder unless configured)."""
+    return str(load_app_settings().get("output_dir") or "").strip() or BASE_DIR
 
 
 def load_glossary():

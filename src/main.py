@@ -8,6 +8,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="GijirokuStudio v2")
     parser.add_argument("--post-process", metavar="FOLDER",
         help="指定フォルダの音声を高精度文字起こしし、スクリーンショットと統合したMarkdownを出力")
+    parser.add_argument("--batch-process", metavar="PARENT",
+        help="親フォルダ内の記録から後処理をしていないものを検知し、まとめて議事録を生成")
+    parser.add_argument("--batch-skip-realtime", action="store_true",
+        help="--batch-process で、リアルタイム議事録がある記録を対象から外す")
     parser.add_argument("--postprocess-backend",
         choices=("fast_ja_en", "haas_ja", "whisper", "reuse_transcript"),
         help="後処理の文字起こし方式（未指定なら設定画面の選択を使用）")
@@ -36,6 +40,11 @@ if __name__ == "__main__":
     if (args.server_reports or args.server_public_host or args.server_secure_cookie
             or args.server_ocr or args.server_summary) and not args.server:
         parser.error("--server-* オプションは --server と同時に指定してください")
+
+    if args.batch_skip_realtime and not args.batch_process:
+        parser.error("--batch-skip-realtime は --batch-process と同時に指定してください")
+    if args.batch_process and (args.server or args.import_video or args.post_process):
+        parser.error("--batch-process は他の処理と同時に指定できません")
 
     from gijiroku.network import apply_saved_network_settings
     apply_saved_network_settings()
@@ -74,6 +83,23 @@ if __name__ == "__main__":
             print(f"  - 保存先: {imported_folder}")
         except Exception as e:
             print(f"[ERROR] {e}")
+            sys.exit(1)
+    elif args.batch_process:
+        from gijiroku.postprocess.batch import process_batch, scan_recordings, select_unprocessed
+
+        try:
+            rows = scan_recordings(args.batch_process)
+        except OSError as e:
+            print(f"[ERROR] {e}")
+            sys.exit(1)
+        targets = select_unprocessed(rows, include_realtime=not args.batch_skip_realtime)
+        print(f"記録 {len(rows)}件 / 未処理 {len(targets)}件")
+        result = process_batch([row["path"] for row in targets],
+                               backend=args.postprocess_backend)
+        print(f"一括処理完了: 成功 {len(result['done'])}件 / 失敗 {len(result['failed'])}件")
+        for folder, message in result["failed"]:
+            print(f"  - {folder}: {message}")
+        if result["failed"]:
             sys.exit(1)
     elif args.post_process:
         from gijiroku.postprocess.pipeline import post_process_folder

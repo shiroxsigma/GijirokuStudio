@@ -26,7 +26,8 @@ import pyaudiowpatch as pyaudio
 
 from .paths import (BASE_DIR, SRC_DIR, FFMPEG_PATH, SETTINGS_PATH, GLOSSARY_PATH,
                     MODELS_DIR, ROLE_SELF, ROLE_OTHER, ROLE_TRACK_SELF, ROLE_TRACK_OTHER,
-                    sanitize_name, clean_window_meeting_name, find_report_file)
+                    sanitize_name, clean_window_meeting_name, find_report_file,
+                    check_output_dir, recording_dir_name)
 from .audio.clock import CaptureClock, CapturePacket
 from .audio.microphone import MicrophoneGate
 from .audio.pipeline import (TimelineSource, RecordingProcessor,
@@ -56,6 +57,8 @@ from .postprocess.render import fmt_timestamp
 from .postprocess.video import import_video_file
 from .postprocess.pipeline import post_process_folder, export_meeting_reports
 from .postprocess.common import PostProcessCancelled
+from .postprocess.batch import (STATE_REALTIME, process_batch, scan_recordings,
+                                select_unprocessed)
 
 # Extra entry in the display picker: capture a dragged rectangle instead of a
 # whole monitor.
@@ -406,6 +409,12 @@ class MeetingRecorderGUI:
         self.CAPTURE_REGION = None
         self.CAPTURE_MAX_EDGE = 1600   # 0 disables the downscale
 
+        # Where new recordings go. "" = the project folder. OUTPUT_DIR applies to
+        # this session; DEFAULT_OUTPUT_DIR is what settings.json remembers.
+        self.OUTPUT_DIR = ""
+        self.DEFAULT_OUTPUT_DIR = ""
+        self._batch_parent = None
+
         # Slide OCR during post-processing. Off by default: it needs the
         # Windows Japanese OCR language pack and adds time to every run.
         self.OCR_ENABLED = False
@@ -492,6 +501,8 @@ class MeetingRecorderGUI:
                         k in region for k in ("left", "top", "width", "height")):
                     self.CAPTURE_REGION = {k: int(region[k])
                                            for k in ("left", "top", "width", "height")}
+                self.DEFAULT_OUTPUT_DIR = str(s.get("output_dir") or "").strip()
+                self.OUTPUT_DIR = self.DEFAULT_OUTPUT_DIR
                 self.OCR_ENABLED = bool(s.get("ocr_enabled", self.OCR_ENABLED))
                 self.SUMMARY_PROVIDER = str(s.get("summary_provider", self.SUMMARY_PROVIDER))
                 self.SUMMARY_MODEL = str(s.get("summary_model", self.SUMMARY_MODEL))
@@ -545,6 +556,7 @@ class MeetingRecorderGUI:
                 "default_language": self.DEFAULT_LANGUAGE,
                 "capture_region": self.CAPTURE_REGION,
                 "capture_max_edge": self.CAPTURE_MAX_EDGE,
+                "output_dir": self.DEFAULT_OUTPUT_DIR,
                 "ocr_enabled": self.OCR_ENABLED,
                 "summary_provider": self.SUMMARY_PROVIDER,
                 "summary_model": self.SUMMARY_MODEL,
@@ -580,6 +592,7 @@ class MeetingRecorderGUI:
         menu_rec = tk.Menu(menubar, tearoff=0)
         menu_rec.add_command(label="記録一覧を開く...",
                              command=self._open_recordings_browser)
+        menu_rec.add_command(label="未処理の記録を一括処理...", command=self._run_batch)
         menubar.add_cascade(label="記録", menu=menu_rec)
         self.root.config(menu=menubar)
 
@@ -646,9 +659,25 @@ class MeetingRecorderGUI:
         self.entry_meeting = ttk.Entry(frame_set, width=34)
         self.entry_meeting.grid(row=0, column=1, padx=10, pady=3, sticky="ew")
 
-        ttk.Label(frame_set, text="対象画面:").grid(row=1, column=0, sticky="nw", pady=3)
+        ttk.Label(frame_set, text="保存先:").grid(row=1, column=0, sticky="w", pady=3)
+        out_frame = ttk.Frame(frame_set)
+        out_frame.grid(row=1, column=1, padx=10, pady=3, sticky="ew")
+        self.btn_reset_output = ttk.Button(
+            out_frame, text="標準に戻す", command=self._reset_output_dir)
+        self.btn_reset_output.pack(side="right", padx=(4, 0))
+        self.btn_default_output = ttk.Button(
+            out_frame, text="既定にする", command=self._save_output_dir_as_default)
+        self.btn_default_output.pack(side="right", padx=(4, 0))
+        self.btn_choose_output = ttk.Button(
+            out_frame, text="📂 選択...", command=self._choose_output_dir)
+        self.btn_choose_output.pack(side="right", padx=(4, 0))
+        self.entry_output = ttk.Entry(out_frame, state="readonly", width=20)
+        self.entry_output.pack(side="left", fill="x", expand=True)
+        self._refresh_output_dir()
+
+        ttk.Label(frame_set, text="対象画面:").grid(row=2, column=0, sticky="nw", pady=3)
         mon_frame = ttk.Frame(frame_set)
-        mon_frame.grid(row=1, column=1, padx=10, pady=3, sticky="ew")
+        mon_frame.grid(row=2, column=1, padx=10, pady=3, sticky="ew")
         self.combo_monitor = ttk.Combobox(mon_frame, width=34, state="readonly")
         self.combo_monitor.pack(anchor="w", fill="x")
         self.combo_monitor.bind("<<ComboboxSelected>>", self._on_monitor_changed)
@@ -671,9 +700,9 @@ class MeetingRecorderGUI:
         self.label_region = ttk.Label(region_row, text="", style="Muted.TLabel")
         self.label_region.pack(side="left", padx=(8, 0))
 
-        ttk.Label(frame_set, text="音声デバイス:").grid(row=2, column=0, sticky="nw", pady=3)
+        ttk.Label(frame_set, text="音声デバイス:").grid(row=3, column=0, sticky="nw", pady=3)
         audio_frame = ttk.Frame(frame_set)
-        audio_frame.grid(row=2, column=1, padx=10, pady=3, sticky="ew")
+        audio_frame.grid(row=3, column=1, padx=10, pady=3, sticky="ew")
 
         lb_row = ttk.Frame(audio_frame)
         lb_row.pack(fill="x")
@@ -704,31 +733,33 @@ class MeetingRecorderGUI:
             command=self._apply_live_audio_devices, state="disabled")
         self.btn_apply_audio.pack(side="left")
 
-        ttk.Label(frame_set, text="動作モード:").grid(row=3, column=0, sticky="w", pady=3)
+        ttk.Label(frame_set, text="動作モード:").grid(row=4, column=0, sticky="w", pady=3)
         self.combo_mode = ttk.Combobox(frame_set, width=34, state="readonly",
             values=["軽量（録音のみ）", "高負荷（リアルタイム文字起こし）"])
-        self.combo_mode.grid(row=3, column=1, padx=10, pady=3, sticky="ew")
+        self.combo_mode.grid(row=4, column=1, padx=10, pady=3, sticky="ew")
         self.combo_mode.current(1 if self.DEFAULT_MODE == "full" else 0)
         self.combo_mode.bind("<<ComboboxSelected>>", self._on_mode_changed)
 
-        ttk.Label(frame_set, text="文字起こし言語:").grid(row=4, column=0, sticky="w", pady=3)
+        ttk.Label(frame_set, text="文字起こし言語:").grid(row=5, column=0, sticky="w", pady=3)
         self.combo_lang = ttk.Combobox(frame_set, width=34, state="readonly",
             values=[label for label, _ in LANG_OPTIONS])
-        self.combo_lang.grid(row=4, column=1, padx=10, pady=3, sticky="ew")
+        self.combo_lang.grid(row=5, column=1, padx=10, pady=3, sticky="ew")
         lang_idx = next((i for i, (_, code) in enumerate(LANG_OPTIONS)
                          if code == self.DEFAULT_LANGUAGE), 0)
         self.combo_lang.current(lang_idx)
         self.combo_lang.bind("<<ComboboxSelected>>", self._on_lang_changed)
         self._translation_enabled_var = tk.BooleanVar(value=False)
+        check_row = ttk.Frame(frame_set)
+        check_row.grid(row=6, column=1, padx=10, pady=(6, 2), sticky="w")
         self.chk_translation = ttk.Checkbutton(
-            frame_set, text="英語 → 日本語の翻訳を使う",
+            check_row, text="英語 → 日本語の翻訳を使う",
             variable=self._translation_enabled_var, command=self._on_translation_toggle)
-        self.chk_translation.grid(row=5, column=1, padx=10, pady=(6, 2), sticky="w")
+        self.chk_translation.pack(side="left")
         self._record_microphone_var = tk.BooleanVar(value=self.RECORD_MICROPHONE)
         self.chk_microphone = ttk.Checkbutton(
-            frame_set, text="マイクを録音",
+            check_row, text="マイクを録音",
             variable=self._record_microphone_var, command=self._on_microphone_toggle)
-        self.chk_microphone.grid(row=6, column=1, padx=10, pady=2, sticky="w")
+        self.chk_microphone.pack(side="left", padx=(16, 0))
         self._share_follow_var = tk.BooleanVar(value=self.SHARE_FOLLOW_ENABLED)
         self.chk_share_follow = ttk.Checkbutton(
             frame_set, text="画面共有を自動追従（Teams / Zoom / ブラウザ）",
@@ -799,7 +830,11 @@ class MeetingRecorderGUI:
         self.btn_quick_summary = ttk.Button(
             row_quick, text="✨ 直前の議事録をAI要約",
             command=self._run_quick_ai_summary, state="disabled")
-        self.btn_quick_summary.pack(side="left", padx=(6, 0))
+        # Ahead of the report button: its long file name must not push these out.
+        self.btn_quick_summary.pack(side="right", padx=(6, 0), before=self.btn_open_last_html)
+        self.btn_batch = ttk.Button(
+            row_quick, text="📚 未処理を一括処理", command=self._run_batch)
+        self.btn_batch.pack(side="right", padx=(6, 0), before=self.btn_quick_summary)
 
         self.var_video_snapshots = tk.BooleanVar(value=True)
         self.chk_video_snapshots = ttk.Checkbutton(
@@ -1456,7 +1491,7 @@ class MeetingRecorderGUI:
             return
         if folder is None:
             folder = filedialog.askdirectory(
-                title="サーバーへ送る記録フォルダを選択", initialdir=self._last_record_dir or BASE_DIR)
+                title="サーバーへ送る記録フォルダを選択", initialdir=self._last_record_dir or self._output_root())
         if not folder:
             return
         recording_dir = self._recording_dir
@@ -1634,7 +1669,7 @@ class MeetingRecorderGUI:
             messagebox.showinfo("実行中", "後処理がすでに実行中です。")
             return
         if folder is None:
-            initial_dir = self._last_record_dir if self._last_record_dir else None
+            initial_dir = self._last_record_dir or self._output_root()
             folder = filedialog.askdirectory(
                 title="議事録生成対象フォルダを選択", initialdir=initial_dir)
         if not folder:
@@ -1667,6 +1702,9 @@ class MeetingRecorderGUI:
                 f"動画の音声抽出にffmpeg.exeが必要です。\n\n期待パス:\n{FFMPEG_PATH}")
             return
 
+        output_dir = self._output_root()
+        if not self._output_dir_ready(output_dir):
+            return
         lang = LANG_OPTIONS[self.combo_lang.current()][1]
         capture_scenes = self.var_video_snapshots.get()
         self._post_running = True
@@ -1678,9 +1716,9 @@ class MeetingRecorderGUI:
         self.progress_post.config(value=0)
         self._set_status_badge("● 動画を取込中...", "busy")
         threading.Thread(target=self._video_import_worker,
-                         args=(video_path, lang, capture_scenes), daemon=True).start()
+                         args=(video_path, lang, capture_scenes, output_dir), daemon=True).start()
 
-    def _video_import_worker(self, video_path, lang, capture_scenes):
+    def _video_import_worker(self, video_path, lang, capture_scenes, output_dir=None):
         result = "失敗"
         try:
             folder = import_video_file(
@@ -1689,7 +1727,7 @@ class MeetingRecorderGUI:
                 scene_interval=self.INTERVAL,
                 scene_threshold=self.DHASH_THRESHOLD,
                 max_edge=self.CAPTURE_MAX_EDGE,
-                jpeg_quality=self.JPEG_QUALITY)
+                jpeg_quality=self.JPEG_QUALITY, output_dir=output_dir)
             self._last_record_dir = folder
             post_process_folder(folder, progress=self._post_progress,
                                 cancel=self._post_cancel.is_set)
@@ -1703,6 +1741,198 @@ class MeetingRecorderGUI:
             self._post_running = False
             self.root.after(0, self._log, f"動画からの議事録生成完了 ({result})")
             self.root.after(0, self._finish_postprocess_ui, result)
+
+    # ------------------------------------------------------- Output folder
+
+    def _output_root(self):
+        return getattr(self, "OUTPUT_DIR", "") or BASE_DIR
+
+    def _refresh_output_dir(self):
+        self.entry_output.config(state="normal")
+        self.entry_output.delete(0, tk.END)
+        self.entry_output.insert(0, self._output_root())
+        self.entry_output.config(state="readonly")
+        is_default = self.OUTPUT_DIR == self.DEFAULT_OUTPUT_DIR
+        self.btn_default_output.config(
+            text="✔ 既定の保存先" if is_default else "既定にする",
+            state="disabled" if is_default else "normal")
+        self.btn_reset_output.config(state="normal" if self.OUTPUT_DIR else "disabled")
+
+    def _output_dir_ready(self, path):
+        """Check before work starts: a removed drive must not cost a recording."""
+        try:
+            check_output_dir(path)
+            return True
+        except OSError as e:
+            messagebox.showerror(
+                "保存先を使用できません",
+                f"保存先フォルダに書き込めません。別のフォルダを選んでください。\n\n{path}\n\n{e}",
+                parent=self.root)
+            return False
+
+    def _choose_output_dir(self):
+        """Use another folder from the next recording on, for this session."""
+        current = self._output_root()
+        folder = filedialog.askdirectory(
+            title="記録と議事録の保存先を選択", parent=self.root,
+            initialdir=current if os.path.isdir(current) else BASE_DIR)
+        if not folder:
+            return
+        folder = os.path.normpath(folder)
+        if not self._output_dir_ready(folder):
+            return
+        same_as_app = os.path.normcase(folder) == os.path.normcase(BASE_DIR)
+        self.OUTPUT_DIR = "" if same_as_app else folder
+        self._refresh_output_dir()
+        self._log(f"保存先を変更しました（次の記録から）: {folder}")
+
+    def _save_output_dir_as_default(self):
+        previous = self.DEFAULT_OUTPUT_DIR
+        self.DEFAULT_OUTPUT_DIR = self.OUTPUT_DIR
+        if not self._save_settings():
+            self.DEFAULT_OUTPUT_DIR = previous
+            messagebox.showerror("保存先", "設定を保存できませんでした。", parent=self.root)
+            return
+        self._refresh_output_dir()
+        self._log(f"既定の保存先に設定しました: {self._output_root()}")
+
+    def _reset_output_dir(self):
+        """Point back at the project folder; saving it as default stays explicit."""
+        self.OUTPUT_DIR = ""
+        self._refresh_output_dir()
+        self._log(f"保存先を標準に戻しました（次の記録から）: {BASE_DIR}")
+
+    # ------------------------------------------------- Batch post-processing
+
+    def _run_batch(self):
+        """Pick a parent folder, detect unprocessed recordings, and process them."""
+        if self._post_running:
+            messagebox.showinfo("実行中", "現在の処理が終わってから実行してください。", parent=self.root)
+            return
+        parent = filedialog.askdirectory(
+            title="記録フォルダが入っている親フォルダを選択", parent=self.root,
+            initialdir=self._batch_parent or self._output_root())
+        if not parent:
+            return
+        self._batch_parent = parent
+        try:
+            rows = scan_recordings(parent, exclude=self._recording_dir)
+        except OSError as e:
+            messagebox.showerror("一括処理", f"フォルダを読み取れません。\n{e}", parent=self.root)
+            return
+        if not rows:
+            messagebox.showinfo("一括処理", "このフォルダには記録が見つかりませんでした。", parent=self.root)
+            return
+        if not select_unprocessed(rows):
+            messagebox.showinfo(
+                "一括処理", f"{len(rows)}件の記録はすべて後処理済みです。", parent=self.root)
+            return
+        self._open_batch_dialog(rows)
+
+    def _open_batch_dialog(self, rows):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("GijirokuStudio - 未処理の記録を一括処理")
+        dlg.configure(bg=self._palette["bg"])
+        dlg.geometry("760x440")
+        dlg.minsize(620, 340)
+        dlg.transient(self.root)
+
+        label = ttk.Label(dlg, text="")
+        label.pack(anchor="w", padx=12, pady=(12, 4))
+
+        # Packed before the list so a small window never squeezes them out.
+        buttons = ttk.Frame(dlg, padding=(12, 8))
+        buttons.pack(side="bottom", fill="x")
+        backend = next((text for text, value in POSTPROCESS_BACKENDS
+                        if value == self.POSTPROCESS_BACKEND), self.POSTPROCESS_BACKEND)
+        ttk.Label(
+            dlg, foreground="#6b7280", justify="left",
+            text=f"後処理ASR: {backend}（このPCで1件ずつ処理します）\n"
+                 "リアルタイム議事録は、後処理した議事録で上書きされます。").pack(
+            side="bottom", anchor="w", padx=12)
+        var_realtime = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            dlg, text="リアルタイム議事録だけの記録も後処理する", variable=var_realtime,
+            command=lambda: refill()).pack(side="bottom", anchor="w", padx=12, pady=4)
+
+        body = ttk.Frame(dlg)
+        body.pack(fill="both", expand=True, padx=12)
+        tree = ttk.Treeview(body, columns=("start", "name", "state"),
+                            show="headings", selectmode="extended")
+        for col, text, width in (("start", "開始時刻", 150), ("name", "会議名", 390),
+                                 ("state", "状態", 170)):
+            tree.heading(col, text=text)
+            tree.column(col, width=width, anchor="w")
+        scroll = ttk.Scrollbar(body, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+
+        def update_start(_event=None):
+            count = len(tree.selection())
+            btn_start.config(text=f"▶ {count}件を処理", state="normal" if count else "disabled")
+
+        def refill():
+            tree.delete(*tree.get_children())
+            targets = select_unprocessed(rows, var_realtime.get())
+            for row in targets:
+                state = "リアルタイムのみ" if row["state"] == STATE_REALTIME else "議事録なし"
+                tree.insert("", "end", iid=row["path"],
+                            values=(row["start"] or "-", row["name"], state))
+            tree.selection_set(tree.get_children())
+            label.config(text=f"記録 {len(rows)}件のうち、未処理は {len(targets)}件です。"
+                              "Ctrl+クリックで対象から外せます。")
+            update_start()
+
+        def start():
+            chosen = set(tree.selection())
+            folders = [iid for iid in tree.get_children() if iid in chosen]
+            if self._post_running:
+                messagebox.showinfo("実行中", "現在の処理が終わってから実行してください。", parent=dlg)
+                return
+            dlg.destroy()
+            self._start_batch(folders)
+
+        btn_start = ttk.Button(buttons, command=start)
+        btn_start.pack(side="left")
+        ttk.Button(buttons, text="キャンセル", command=dlg.destroy).pack(side="left", padx=(6, 0))
+        tree.bind("<<TreeviewSelect>>", update_start)
+        refill()
+        dlg.grab_set()
+
+    def _start_batch(self, folders):
+        self._post_running = True
+        self._post_cancel.clear()
+        self.btn_postprocess.config(state="disabled", text="⏳ 一括処理中...")
+        self.btn_import_video.config(state="disabled")
+        self.btn_cancel_post.config(state="normal", text="✖ 中断")
+        self._refresh_action_button_styles()
+        self.progress_post.config(value=0)
+        self._set_status_badge("● 一括処理中...", "busy")
+        self._log(f"一括処理を開始します（{len(folders)}件）")
+        threading.Thread(target=self._batch_worker, args=(folders,), daemon=True).start()
+
+    def _batch_worker(self, folders):
+        result = process_batch(folders, progress=self._post_progress,
+                               cancel=self._post_cancel.is_set)
+        self._post_running = False
+        self.root.after(0, self._finish_batch, len(folders), result)
+
+    def _finish_batch(self, total, result):
+        done, failed = len(result["done"]), result["failed"]
+        status = "中断" if result["cancelled"] else "一部失敗" if failed else "成功"
+        self._finish_postprocess_ui(status)
+        text = f"{total}件中 {done}件の議事録を生成しました。"
+        if result["cancelled"]:
+            text += "\n途中で中断しました。残りは次回の一括処理で検知されます。"
+        if failed:
+            text += f"\n\n失敗 {len(failed)}件:\n" + "\n".join(
+                f"・{os.path.basename(folder)}\n  {message[:120]}" for folder, message in failed[:5])
+            if len(failed) > 5:
+                text += f"\n他 {len(failed) - 5}件（動作ログを確認してください）"
+        self._log(f"一括処理完了（{status}）: 成功 {done}件 / 失敗 {len(failed)}件 / 対象 {total}件")
+        show = messagebox.showwarning if failed else messagebox.showinfo
+        show("一括処理", text, parent=self.root)
 
     def _cancel_postprocess(self):
         """Ask the worker to stop; it checks the flag at each phase boundary."""
@@ -1773,10 +2003,13 @@ class MeetingRecorderGUI:
 
     def _load_latest_recording_shortcut(self, base_dir=None):
         """Restore the newest recording folder's HTML/AI-summary shortcuts on startup."""
-        root_dir = base_dir or BASE_DIR
-        try:
-            entries = []
-            for name in os.listdir(root_dir):
+        entries = []
+        for root_dir in ([base_dir] if base_dir else self._recording_roots()):
+            try:
+                names = os.listdir(root_dir)
+            except OSError:
+                continue   # e.g. the output drive is not connected
+            for name in names:
                 if not re.match(r"^\d{8}_\d{6}_", name):
                     continue
                 full = os.path.join(root_dir, name)
@@ -1787,6 +2020,7 @@ class MeetingRecorderGUI:
                         or os.path.isfile(os.path.join(full, "audio_main.wav"))):
                     continue
                 entries.append((name, full))
+        try:
             if not entries:
                 return
             entries.sort(reverse=True)
@@ -2135,20 +2369,29 @@ class MeetingRecorderGUI:
 
     # ------------------------------------------------------ Recordings browser
 
+    def _recording_roots(self):
+        """Folders that may hold recordings: project, default, and current output."""
+        roots = {}
+        for path in (BASE_DIR, getattr(self, "DEFAULT_OUTPUT_DIR", ""), self._output_root()):
+            if path:
+                roots.setdefault(os.path.normcase(os.path.abspath(path)), path)
+        return list(roots.values())
+
     def _scan_recordings(self):
-        """List recording folders under the app directory and the year folders.
+        """List recording folders under the output folders and their year folders.
 
         Scanned lazily when the window opens, not at startup — a few hundred
         meetings would otherwise slow every launch.
         """
-        roots = [BASE_DIR]
-        try:
-            for name in os.listdir(BASE_DIR):
-                path = os.path.join(BASE_DIR, name)
-                if os.path.isdir(path) and re.fullmatch(r"\d{6,8}", name):
-                    roots.append(path)   # e.g. an IC-recorder import folder
-        except OSError as e:
-            print(f"[記録一覧警告] {e}")
+        roots = self._recording_roots()
+        for base in list(roots):
+            try:
+                for name in os.listdir(base):
+                    path = os.path.join(base, name)
+                    if os.path.isdir(path) and re.fullmatch(r"\d{6,8}", name):
+                        roots.append(path)   # e.g. an IC-recorder import folder
+            except OSError as e:
+                print(f"[記録一覧警告] {e}")
 
         seen = set()
         rows = []
@@ -3541,6 +3784,9 @@ class MeetingRecorderGUI:
             self._recording_selected_audio = selected
             if not self._validate_region():
                 return
+            if not self._output_dir_ready(self._output_root()):
+                return
+            self._recording_output_dir = self._output_root()
             choice = self.combo_monitor.get()
             self._recording_window = self._window_choices.get(choice)
             if self._recording_window:
@@ -3663,7 +3909,8 @@ class MeetingRecorderGUI:
         stamp = now.strftime("%Y%m%d_%H%M%S")
         safe = self._sanitize_name(self._meeting_name)
         suffix = safe if safe else "Meeting"
-        dir_name = os.path.join(BASE_DIR, f"{stamp}_{suffix}")
+        root_dir = self._recording_output_dir
+        dir_name = os.path.join(root_dir, recording_dir_name(root_dir, stamp, suffix))
         os.makedirs(dir_name, exist_ok=True)
         self._recording_dir = dir_name
         self.root.after(0, self._log, f"フォルダー作成: {dir_name}")

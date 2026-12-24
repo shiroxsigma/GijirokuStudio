@@ -7,7 +7,8 @@ import subprocess
 import time
 from PIL import Image
 import imagehash
-from ..paths import BASE_DIR, FFMPEG_PATH, sanitize_name
+from ..paths import FFMPEG_PATH, check_output_dir, recording_dir_name, sanitize_name
+from ..settings import default_output_dir
 from .common import PostProcessCancelled
 
 # --------------------------------------------------------------- Entry point
@@ -81,7 +82,8 @@ def _extract_video_snapshots(video_path, folder, interval=5.0, threshold=10,
 
 def import_video_file(video_path, language="auto", progress=None, cancel=None,
                       capture_scenes=False, scene_interval=5.0,
-                      scene_threshold=10, max_edge=1600, jpeg_quality=85):
+                      scene_threshold=10, max_edge=1600, jpeg_quality=85,
+                      output_dir=None):
     """Create a meeting folder from a video without modifying the source file.
 
     The video stream itself is not copied. ffmpeg extracts a standard
@@ -104,11 +106,13 @@ def import_video_file(video_path, language="auto", progress=None, cancel=None,
     stem = os.path.splitext(os.path.basename(video_path))[0]
     safe = sanitize_name(stem) or "Video"
     now = datetime.datetime.now()
-    base_name = f"{now.strftime('%Y%m%d_%H%M%S')}_{safe}"
-    folder = os.path.join(BASE_DIR, base_name)
+    output_dir = output_dir or default_output_dir()
+    check_output_dir(output_dir)
+    base_name = recording_dir_name(output_dir, now.strftime('%Y%m%d_%H%M%S'), safe)
+    folder = os.path.join(output_dir, base_name)
     suffix = 2
     while os.path.exists(folder):
-        folder = os.path.join(BASE_DIR, f"{base_name}_{suffix}")
+        folder = os.path.join(output_dir, f"{base_name}_{suffix}")
         suffix += 1
     os.makedirs(folder)
 

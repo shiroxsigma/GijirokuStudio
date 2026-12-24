@@ -2,6 +2,7 @@
 
 import os
 import re
+import tempfile
 
 SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE_DIR = os.path.dirname(SRC_DIR)
@@ -63,6 +64,21 @@ def report_filename(meeting_name, ext):
     if safe:
         return f"meeting_report_{safe}.{ext}"
     return f"meeting_report.{ext}"
+
+
+def recording_dir_name(root, stamp, name):
+    """Build <stamp>_<name>, shortened only when files inside would pass MAX_PATH."""
+    # "\\meeting_report_" + the name (80 at most) + ".html"
+    longest_file = len("\\meeting_report_.html") + min(len(name), 80)
+    room = 255 - len(os.path.abspath(root)) - len(f"\\{stamp}_") - longest_file
+    return f"{stamp}_{name[:max(10, room)].rstrip('. ')}"
+
+
+def check_output_dir(path):
+    """Create the output folder if needed and prove it is writable (raises OSError)."""
+    os.makedirs(path, exist_ok=True)
+    with tempfile.TemporaryFile(dir=path):
+        pass
 
 
 def find_report_file(folder, ext, meeting_name=""):
